@@ -1,0 +1,46 @@
+[
+  {
+    "id": "diag_lines",
+    "file": "diag_lines.png",
+    "category": "synthetic-torture",
+    "width": 512,
+    "height": 512,
+    "target_width": 64,
+    "target_height": 64,
+    "palette_size": 16,
+    "description": "1-3px diagonal polarity lines: dark-on-light and light-on-dark diagonals plus crosshatch in four quadrants"
+  },
+  {
+    "id": "concentric_rings",
+    "file": "concentric_rings.png",
+    "category": "synthetic-torture",
+    "width": 512,
+    "height": 512,
+    "target_width": 64,
+    "target_height": 64,
+    "palette_size": 16,
+    "description": "concentric rings with white separators, a red triangle and a teal/violet hexagon badge"
+  },
+  {
+    "id": "gradient_silhouette",
+    "file": "gradient_silhouette.png",
+    "category": "synthetic-torture",
+    "width": 512,
+    "height": 512,
+    "target_width": 64,
+    "target_height": 64,
+    "palette_size": 16,
+    "description": "sunset Oklab gradient plus navy silhouette character with 2px eye highlights"
+  },
+  {
+    "id": "alpha_sprite_star",
+    "file": "alpha_sprite_star.png",
+    "category": "synthetic-alpha",
+    "width": 512,
+    "height": 512,
+    "target_width": 64,
+    "target_height": 64,
+    "palette_size": 16,
+    "description": "transparent background AA star with supersampled alpha edges and dark outline ring"
+  }
+]

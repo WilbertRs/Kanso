@@ -1,0 +1,11 @@
+[package]
+name = "kanso-core"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic, semantics-aware image-to-pixel-art conversion engine (pure Rust, WASM-compatible)"
+
+# Zero dependencies by design: kanso-core must compile cleanly to
+# wasm32-unknown-unknown and must never gain host-only deps (filesystem,
+# network, ONNX). See CLAUDE.md invariants 3 and 5.
+
+[dependencies]

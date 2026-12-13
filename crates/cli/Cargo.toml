@@ -1,0 +1,13 @@
+[package]
+name = "kanso-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native kanso CLI: converts photos/illustrations to authentic 1x pixel art"
+
+[[bin]]
+name = "kanso"
+path = "src/main.rs"
+
+[dependencies]
+kanso-core = { path = "../core" }
+clap.workspace = true
