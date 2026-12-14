@@ -11,7 +11,11 @@ export default defineConfig({
     format: 'es',
   },
   server: {
-    // No SharedArrayBuffer in M4 (no ONNX threads yet — M5 will add COOP/COEP).
+    // Milestone 5: deliberately NO COOP/COEP headers. GitHub Pages (the M6
+    // target) cannot send them, so the studio must work without
+    // SharedArrayBuffer — onnxruntime-web runs single-threaded SIMD WASM
+    // (see worker/onnx.ts, `crossOriginIsolated` check) and the Kanso WASM
+    // core is single-threaded by design.
     headers: {},
   },
 });

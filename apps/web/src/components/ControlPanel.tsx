@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { PalettePreset, PipelineConfig } from '../lib/types';
+import type { AiStatus, PalettePreset, PipelineConfig, SceneChip } from '../lib/types';
 import { parseHexPaste } from '../lib/image';
+import { AiPanel } from './AiPanel';
 
 export const PROFILES: { id: string; label: string; blurb: string }[] = [
   { id: 'photo-abstract', label: 'Photo Abstract', blurb: 'Photos & paintings — strong flattening' },
@@ -24,6 +25,17 @@ interface Props {
   onExport1x: () => void;
   onExportUpscaled: (scale: number) => void;
   onExportPalette: (kind: 'hex' | 'gpl') => void;
+  // --- Milestone 5 AI Scene Assist ---
+  aiEnabled: boolean;
+  onAiToggle: (v: boolean) => void;
+  aiStrength: number;
+  onAiStrength: (v: number) => void;
+  aiStatus: AiStatus;
+  sceneChips: SceneChip[];
+  aiMs: number | null;
+  aiCached: boolean;
+  onAiClearCache: () => void;
+  onAiLoadLocal: (file: File) => void;
 }
 
 function Row({ label, children, hint }: { label: string; children: JSX.Element | JSX.Element[]; hint?: string }) {
@@ -120,6 +132,20 @@ export function ControlPanel(props: Props) {
         </div>
       </section>
 
+      {/* AI Scene Assist (Milestone 5) */}
+      <AiPanel
+        enabled={props.aiEnabled}
+        onToggle={props.onAiToggle}
+        strength={props.aiStrength}
+        onStrength={props.onAiStrength}
+        status={props.aiStatus}
+        chips={props.sceneChips}
+        aiMs={props.aiMs}
+        aiCached={props.aiCached}
+        onClearCache={props.onAiClearCache}
+        onLoadLocal={props.onAiLoadLocal}
+      />
+
       {/* Primary controls */}
       <section>
         <h2 class="mb-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-500">Output</h2>
@@ -162,6 +188,34 @@ export function ControlPanel(props: Props) {
             />
           </Row>
         )}
+        <Row
+          label="Texture clumping"
+          hint={`${Math.round(config.texture_suppress * 100)}%`}
+        >
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={Math.round(config.texture_suppress * 100)}
+            onInput={(e) =>
+              onChange({ texture_suppress: Number((e.target as HTMLInputElement).value) / 100 })
+            }
+            class="w-36 accent-amber-400"
+          />
+          <input
+            type="number"
+            min={0}
+            max={100}
+            value={Math.round(config.texture_suppress * 100)}
+            onChange={(e) =>
+              onChange({
+                texture_suppress:
+                  Math.min(100, Math.max(0, Number((e.target as HTMLInputElement).value))) / 100,
+              })
+            }
+            class="w-14 rounded bg-white/5 px-1.5 py-1 text-xs tabular-nums"
+          />
+        </Row>
         <Row label="Palette source">
           <select
             value={paletteSourceValue}

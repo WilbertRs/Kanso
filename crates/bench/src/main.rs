@@ -38,6 +38,12 @@ struct Args {
     /// Directory holding the fixture PNGs and manifest.json.
     #[arg(long, default_value = "fixtures")]
     fixtures_dir: PathBuf,
+    /// Optional directory of extra images (png/jpg/jpeg/webp) to benchmark
+    /// alongside the synthetic fixtures — e.g. your own landscape photos.
+    /// Extras always run the PhotoAbstract profile at a 64px long-edge
+    /// target with a 32-colour budget (sorted by filename for determinism).
+    #[arg(long)]
+    extra_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -70,11 +76,72 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    let entries = fixtures::ensure_fixtures(&args.fixtures_dir)?;
+    let fixture_entries = fixtures::ensure_fixtures(&args.fixtures_dir)?;
+    // Unified work list: (entry, base_dir). Manifest entries pair with the
+    // fixtures dir; --extra-dir images pair with their own directory so no
+    // new field is needed on the serde-persisted ManifestEntry.
+    let mut work: Vec<(fixtures::ManifestEntry, PathBuf)> = fixture_entries
+        .into_iter()
+        .map(|e| (e, args.fixtures_dir.clone()))
+        .collect();
+    if let Some(extra) = &args.extra_dir {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let rd = std::fs::read_dir(extra)
+            .map_err(|e| format!("cannot read --extra-dir {}: {e}", extra.display()))?;
+        for item in rd {
+            let p = item
+                .map_err(|e| format!("cannot read dir entry in {}: {e}", extra.display()))?
+                .path();
+            let is_image = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| {
+                    matches!(
+                        x.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp"
+                    )
+                })
+                .unwrap_or(false);
+            if is_image {
+                paths.push(p);
+            }
+        }
+        paths.sort();
+        for p in paths {
+            let grid = fixtures::load_grid(&p)?;
+            let (w, h) = (grid.width, grid.height);
+            let long = w.max(h).max(1);
+            // 64px long-edge target, aspect preserved.
+            let (tw, th) = ((64u32 * w / long).max(1), (64u32 * h / long).max(1));
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("extra")
+                .to_string();
+            work.push((
+                fixtures::ManifestEntry {
+                    id: stem,
+                    file: p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    category: "extra-photo".to_string(),
+                    width: w,
+                    height: h,
+                    target_width: tw,
+                    target_height: th,
+                    palette_size: 32,
+                    description: format!("extra image {}", p.display()),
+                },
+                extra.clone(),
+            ));
+        }
+    }
     let mut rows: Vec<report::BenchRow> = Vec::new();
 
-    for entry in &entries {
-        let src = fixtures::load_grid(&args.fixtures_dir.join(&entry.file))?;
+    for (entry, base_dir) in &work {
+        let src = fixtures::load_grid(&base_dir.join(&entry.file))?;
         let (tw, th, pal) = (entry.target_width, entry.target_height, entry.palette_size);
         // Calibrated references (Milestone 2): ΔE vs Linear-RGB
         // alpha-weighted area average; IoU vs source-res edges max-pooled

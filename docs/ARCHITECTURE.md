@@ -224,6 +224,8 @@ pub struct DebugArtifacts {
 
 \* If `ExternalMaps.importance\_map` is provided (from tiny saliency model), map foreground to $\[0.75, 1.0]$ and background to $\[0.15, 0.35]$.
 
+\* \*\*Milestone 5 update — semantic mode (SegFormer) + texture clumping:\*\* All external maps (`edge\_map`, `importance\_map`, `flatten\_map`) may be supplied at *any resolution ≥1×1* (e.g. 128×128 SegFormer output); `kanso-core` bilinearly resamples them to working resolution once (metadata only — never cell colours). When `flatten\_map` is present, edge blending branches to a spatially-varying floor: `edge = max(ext\_edge, clutter\_gated\_xdog \* (1.0 − 0.85 \* flatten\_map))` — SegFormer only emits inter-class boundaries, so hero interiors (flatten 0.08) keep ~93% XDoG detail (eyes, seams) while foliage interiors (flatten 0.85) crush to ~15–28% after the clutter gate; class boundaries win at `ext\_edge = 1.0`. The legacy 0.35 floor above applies only when `flatten\_map` is absent (TEED-style). Importance remaps smoothly through three bands — background `[0.12, 0.28]`, mid `[0.45, 0.70]`, foreground `[0.75, 1.0]` — with no cliff. Stage 1 gains per-pixel effective suppress `f_eff = clamp(texture_suppress + 0.55·flatten − 0.65·ext_edge, 0, 1)`: the centre-detail safeguard disables only above 0.70 (semantic evidence required — the scalar alone never destroys line art), and a Stage 1b bilateral relax pass (ramp 0.65→0.95) plus Stage 2's local edge-density clutter gate clump saturated texture patches (foliage/gravel) into bold 2–3 tone clusters while isolated contours stay untouched.
+
 
 
 

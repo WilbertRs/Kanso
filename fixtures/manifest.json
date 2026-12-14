@@ -42,5 +42,16 @@
     "target_height": 64,
     "palette_size": 16,
     "description": "transparent background AA star with supersampled alpha edges and dark outline ring"
+  },
+  {
+    "id": "foliage_landscape",
+    "file": "foliage_landscape.png",
+    "category": "synthetic-photo",
+    "width": 512,
+    "height": 512,
+    "target_width": 64,
+    "target_height": 64,
+    "palette_size": 16,
+    "description": "layered landscape: sky gradient, distant hill, dense multi-tone leaf-speckle tree canopy, grass foreground and a crisp wooden signpost (Milestone 5 texture-clumping torture test)"
   }
 ]

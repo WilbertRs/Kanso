@@ -1,15 +1,36 @@
-/// Kanso Web Worker: owns the WASM module so the main thread never blocks.
+/// Kanso Web Worker: owns the WASM module + optional SegFormer semantic AI
+/// so the main thread never blocks.
 ///
-/// Latest-wins coalescing: at most one *pending* request is queued; a new
-/// request replaces the pending one (the replaced rgba buffer is simply
-/// dropped — it was transferred, so no copy cost). A request already
+/// Latest-wins coalescing for converts: at most one *pending* request is
+/// queued; a new request replaces the pending one. A request already
 /// running (WASM convert is synchronous) always finishes; its result is
 /// still posted but the main thread discards stale ids.
 ///
-/// M5 plug-in point: `extEdge`/`extImp` in convert requests are forwarded
-/// verbatim to `convert_image` (null throughout M4).
+/// Milestone 5 semantic AI: when enabled, the worker lazily downloads the
+/// quantized SegFormer model (IndexedDB-cached after first success),
+/// runs it ONCE per source image, and caches the synthesized
+/// edge/importance/flatten maps (128×128) keyed by `imageId`. Every later
+/// convert for that image reuses them (AI Strength scaling applied at
+/// call time) — zero re-inference on slider drags. Converts never block
+/// on inference: if maps are not ready yet, the convert runs mapless and
+/// the later `ai-maps` message triggers a main-thread reconvert.
 
-import type { WorkerRequest, WorkerResponse } from '../lib/types';
+import type {
+  AiStatus,
+  ExternalMap,
+  WorkerRequest,
+  WorkerResponse,
+} from '../lib/types';
+import { synthesizeMaps, type SemanticMaps } from './ade20k';
+import { runSegformer } from './segformer';
+import {
+  clearModelCache,
+} from './modelCache';
+import {
+  ensureSession,
+  releaseSession,
+  type AiSession,
+} from './onnx';
 
 // The generated pkg is copied to src/wasm-pkg by `npm run build:wasm`
 // (wasm-pack build crates/wasm --out-dir apps/web/src/wasm-pkg).
@@ -32,27 +53,169 @@ let wasmReady = false;
 let pending: Extract<WorkerRequest, { type: 'convert' }> | null = null;
 let running = false;
 
+// --- AI state -------------------------------------------------------------
+let aiEnabled = false;
+let aiSession: AiSession | null = null;
+let aiSessionPromise: Promise<AiSession> | null = null;
+/** Per-image semantic maps (LRU, insertion-ordered, capped). */
+const semanticCache = new Map<string, SemanticMaps>();
+const SEMANTIC_CACHE_CAP = 4;
+/** Latest image awaiting maps (session not ready yet). */
+interface AiImage {
+  imageId: string;
+  rgba: Uint8Array;
+  width: number;
+  height: number;
+}
+let pendingAiImage: AiImage | null = null;
+/** Most recent image seen (so enabling AI later segments it). */
+let currentAiImage: AiImage | null = null;
+
+function postAiStatus(status: AiStatus): void {
+  const response: WorkerResponse = { type: 'ai-status', status };
+  postMessage(response);
+}
+
+function cachePut(imageId: string, maps: SemanticMaps): void {
+  semanticCache.delete(imageId); // refresh LRU position
+  semanticCache.set(imageId, maps);
+  while (semanticCache.size > SEMANTIC_CACHE_CAP) {
+    const oldest = semanticCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    semanticCache.delete(oldest);
+  }
+}
+
+async function ensureAiSession(cachedBytes?: ArrayBuffer): Promise<AiSession> {
+  if (aiSession && !cachedBytes) return aiSession;
+  if (aiSessionPromise && !cachedBytes) return aiSessionPromise;
+  aiSessionPromise = ensureSession(
+    {
+      onDownloading: (received, total) =>
+        postAiStatus({ state: 'downloading', received, total }),
+      onLoading: () => postAiStatus({ state: 'loading' }),
+    },
+    cachedBytes,
+  )
+    .then(async (s) => {
+      await releaseSession(aiSession); // replace any previous (local file)
+      aiSession = s;
+      postAiStatus({
+        state: 'ready',
+        provider: s.provider,
+        message: s.fromCache ? 'Cached offline' : undefined,
+      });
+      return s;
+    })
+    .catch((e: unknown) => {
+      aiSessionPromise = null;
+      const message = e instanceof Error ? e.message : String(e);
+      postAiStatus({ state: 'error', message });
+      throw e;
+    });
+  return aiSessionPromise;
+}
+
+async function runAiForImage(image: AiImage): Promise<void> {
+  if (semanticCache.has(image.imageId)) return;
+  let session: AiSession;
+  try {
+    session = await ensureAiSession();
+  } catch {
+    return; // status already posted; converts continue mapless
+  }
+  if (semanticCache.has(image.imageId)) return;
+  try {
+    const { labels, outW, outH, ms } = await runSegformer(
+      session,
+      image.rgba,
+      image.width,
+      image.height,
+    );
+    const maps = synthesizeMaps(labels, outW, outH);
+    cachePut(image.imageId, maps);
+    const response: WorkerResponse = {
+      type: 'ai-maps',
+      imageId: image.imageId,
+      overlay: maps.overlayRgba.buffer.slice(0) as ArrayBuffer,
+      overlayW: outW,
+      overlayH: outH,
+      chips: maps.chips,
+      ms,
+      cached: false,
+    };
+    postMessage(response, [response.overlay]);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    postAiStatus({ state: 'error', message });
+  }
+}
+
+/** Scale cached 128×128 maps by AI Strength into fresh Float32Arrays. */
+function scaledMaps(
+  maps: SemanticMaps,
+  strength: number,
+): { edge: ExternalMap; imp: ExternalMap; flatten: ExternalMap } {
+  const s = Math.min(1, Math.max(0, strength));
+  const scale = (src: Float32Array, f: (v: number) => number): ExternalMap => ({
+    data: src.map(f),
+    w: maps.outW,
+    h: maps.outH,
+  });
+  return {
+    edge: scale(maps.edge, (v) => v * s),
+    imp: scale(maps.importance, (v) => 0.5 + (v - 0.5) * s),
+    flatten: scale(maps.flatten, (v) => v * s),
+  };
+}
+
+// --- WASM convert ---------------------------------------------------------
+
+let wasmReadyPromise: Promise<void> | null = null;
 async function ensureWasm(): Promise<void> {
   if (wasmReady) return;
-  await init({ module_or_path: wasmUrl });
-  wasmReady = true;
+  if (!wasmReadyPromise) {
+    wasmReadyPromise = init({ module_or_path: wasmUrl }).then(() => {
+      wasmReady = true;
+    });
+  }
+  await wasmReadyPromise;
 }
 
 function runConvert(req: Extract<WorkerRequest, { type: 'convert' }>): void {
   running = true;
+  const t0 = performance.now();
   try {
     const rgba = new Uint8Array(req.rgba);
+    // Semantic maps: explicit request maps win; otherwise the cached AI
+    // maps for this image (strength-scaled). Absent ⇒ empty slices/0 dims.
+    let edge: ExternalMap | null = req.extEdge;
+    let imp: ExternalMap | null = req.extImp;
+    let flatten: ExternalMap | null = req.extFlatten;
+    if (!edge && !imp && !flatten && aiEnabled) {
+      const cached = semanticCache.get(req.imageId);
+      if (cached) {
+        const scaled = scaledMaps(cached, req.aiStrength);
+        edge = scaled.edge;
+        imp = scaled.imp;
+        flatten = scaled.flatten;
+      }
+    }
+    const empty = new Float32Array(0);
     const out = convert_image(
       rgba,
       req.width,
       req.height,
       req.configJson,
-      req.extEdge ? Array.from(req.extEdge.data) : null,
-      req.extEdge?.w ?? 0,
-      req.extEdge?.h ?? 0,
-      req.extImp ? Array.from(req.extImp.data) : null,
-      req.extImp?.w ?? 0,
-      req.extImp?.h ?? 0,
+      edge ? edge.data : empty,
+      edge?.w ?? 0,
+      edge?.h ?? 0,
+      imp ? imp.data : empty,
+      imp?.w ?? 0,
+      imp?.h ?? 0,
+      flatten ? flatten.data : empty,
+      flatten?.w ?? 0,
+      flatten?.h ?? 0,
     );
     const resultBytes = out.rgba;
     const response: WorkerResponse = {
@@ -62,16 +225,18 @@ function runConvert(req: Extract<WorkerRequest, { type: 'convert' }>): void {
       width: out.width,
       height: out.height,
       paletteHex: out.palette_hex,
-      elapsedMs: out.elapsed_ms,
+      // Rust bridge cannot use std::time::Instant on wasm32 (it aborts);
+      // measure wall time here instead.
+      elapsedMs: performance.now() - t0,
     };
     const transfer: ArrayBuffer[] = [response.rgba as ArrayBuffer];
     if (out.has_debug) {
       const flat = out.debug_flattened_rgba;
-      const edge = out.debug_edge_rgba;
-      const imp = out.debug_importance_rgba;
+      const edgeBuf = out.debug_edge_rgba;
+      const impBuf = out.debug_importance_rgba;
       const prot = out.debug_protection_rgba;
       const pre = out.debug_pre_cleanup_rgba;
-      if (flat && edge && imp && prot && pre) {
+      if (flat && edgeBuf && impBuf && prot && pre) {
         const toBuf = (v: Uint8Array): ArrayBuffer => v.buffer.slice(0) as ArrayBuffer;
         response.debug = {
           workW: out.debug_work_width,
@@ -79,8 +244,8 @@ function runConvert(req: Extract<WorkerRequest, { type: 'convert' }>): void {
           targetW: out.debug_width,
           targetH: out.debug_height,
           flattened: toBuf(new Uint8Array(flat)),
-          edge: toBuf(new Uint8Array(edge)),
-          importance: toBuf(new Uint8Array(imp)),
+          edge: toBuf(new Uint8Array(edgeBuf)),
+          importance: toBuf(new Uint8Array(impBuf)),
           protection: toBuf(new Uint8Array(prot)),
           preCleanup: toBuf(new Uint8Array(pre)),
         };
@@ -160,6 +325,72 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const message = e instanceof Error ? e.message : String(e);
       postMessage({ type: 'error', message } satisfies WorkerResponse);
     }
+    return;
+  }
+  // --- Milestone 5 AI control messages ---
+  if (msg.type === 'ai-set-enabled') {
+    const req = msg as Extract<WorkerRequest, { type: 'ai-set-enabled' }>;
+    aiEnabled = req.enabled;
+    if (aiEnabled) {
+      void ensureAiSession()
+        .then(() => {
+          const target = pendingAiImage ?? currentAiImage;
+          if (target) void runAiForImage(target);
+        })
+        .catch(() => undefined); // status already posted
+    } else {
+      postAiStatus({ state: 'idle' });
+    }
+    return;
+  }
+  if (msg.type === 'ai-image') {
+    const req = msg as Extract<WorkerRequest, { type: 'ai-image' }>;
+    const image = {
+      imageId: req.imageId,
+      rgba: new Uint8Array(req.rgba),
+      width: req.width,
+      height: req.height,
+    };
+    currentAiImage = image;
+    if (aiEnabled) {
+      if (semanticCache.has(req.imageId)) {
+        const maps = semanticCache.get(req.imageId) as SemanticMaps;
+        const response: WorkerResponse = {
+          type: 'ai-maps',
+          imageId: req.imageId,
+          overlay: maps.overlayRgba.buffer.slice(0) as ArrayBuffer,
+          overlayW: maps.outW,
+          overlayH: maps.outH,
+          chips: maps.chips,
+          ms: 0,
+          cached: true,
+        };
+        postMessage(response, [response.overlay]);
+      } else {
+        pendingAiImage = image;
+        void runAiForImage(image);
+      }
+    }
+    return;
+  }
+  if (msg.type === 'ai-load-local-model') {
+    const req = msg as Extract<WorkerRequest, { type: 'ai-load-local-model' }>;
+    aiEnabled = true;
+    void ensureAiSession(req.bytes)
+      .then(() => {
+        const target = pendingAiImage ?? currentAiImage;
+        if (target) void runAiForImage(target);
+      })
+      .catch(() => undefined);
+    return;
+  }
+  if (msg.type === 'ai-clear-cache') {
+    aiSessionPromise = null;
+    void releaseSession(aiSession).then(() => {
+      aiSession = null;
+    });
+    void clearModelCache();
+    postAiStatus({ state: 'idle' });
     return;
   }
   // convert: latest-wins — replace any queued (not yet running) request.

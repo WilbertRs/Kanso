@@ -28,3 +28,22 @@ jobs:
 
       - name: Check kanso-core for WASM target
         run: cargo check -p kanso-core --target wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build WASM bundle
+        run: wasm-pack build crates/wasm --target web --release --out-dir apps/web/src/wasm-pkg
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Typecheck + build Web Playground
+        working-directory: apps/web
+        run: npm ci && npm run typecheck && npm run build

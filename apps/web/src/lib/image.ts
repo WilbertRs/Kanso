@@ -4,6 +4,18 @@
 
 import type { SourceImage } from './types';
 
+let sourceCounter = 0;
+
+/** Fresh per-load identity (worker semantic-cache key + debug-cache scoping). */
+function nextSourceId(): string {
+  sourceCounter += 1;
+  const uuid =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+  return `src-${sourceCounter}-${uuid}`;
+}
+
 /** Decode a Blob/File/URL into RGBA pixels via createImageBitmap. */
 export async function decodeImage(
   source: Blob | string,
@@ -13,6 +25,14 @@ export async function decodeImage(
   if (typeof source === 'string') {
     const res = await fetch(source);
     if (!res.ok) throw new Error(`failed to load ${source}: ${res.status}`);
+    // Guard against SPA-fallback / wrong-path URLs returning HTML with 200:
+    // decoding that as an image fails opaquely ("could not be decoded").
+    const ct = res.headers.get('content-type') ?? '';
+    if (!ct.startsWith('image/')) {
+      throw new Error(
+        `failed to load ${source}: expected an image but server returned ${ct || 'unknown content type'} (check the path — samples live under samples/)`,
+      );
+    }
     blob = await res.blob();
   } else {
     blob = source;
@@ -25,6 +45,7 @@ export async function decodeImage(
   const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
   bitmap.close();
   return {
+    id: nextSourceId(),
     rgba: data.data,
     width: data.width,
     height: data.height,

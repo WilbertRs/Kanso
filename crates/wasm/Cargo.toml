@@ -8,5 +8,6 @@ description = "Thin wasm-bindgen bridge exposing the Kanso core to Web Workers"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-kanso-core = { path = "../core" }
+kanso-core = { path = "../core", features = ["serde"] }
+serde_json.workspace = true
 wasm-bindgen.workspace = true

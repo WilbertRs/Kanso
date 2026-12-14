@@ -12,6 +12,7 @@
     "build:wasm": "wasm-pack build ../../crates/wasm --target web --release --out-dir ../../apps/web/src/wasm-pkg"
   },
   "dependencies": {
+    "onnxruntime-web": "~1.24.0",
     "preact": "^10.29.0"
   },
   "devDependencies": {

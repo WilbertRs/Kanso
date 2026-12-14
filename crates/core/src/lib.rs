@@ -26,6 +26,7 @@ pub mod palette;
 pub mod palettes;
 pub mod preprocess;
 pub mod refine;
+pub mod resize;
 pub mod sampling;
 pub mod types;
 
@@ -52,7 +53,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// * [`KansoError::InvalidImageData`] — empty input or `data.len()` does not
 ///   match `width * height`.
 /// * [`KansoError::DimensionMismatch`] / [`KansoError::InvalidConfig`] —
-///   external maps have wrong dimensions or non-finite values.
+///   external maps are internally inconsistent (zero-sized or short buffer),
+///   non-finite, or outside `[0.0, 1.0]`. Map *resolution* is free: any
+///   ≥1×1 map is bilinearly resampled to the working resolution (Milestone 5).
 pub fn convert(
     input: &Grid<Srgb8>,
     config: &PipelineConfig,
@@ -107,6 +110,24 @@ pub fn convert(
     // and beyond r=5 the marginal flattening is invisible at target
     // resolution while the quadratic tap growth dominated the 1024²
     // runtime (Milestone 3 profiling).
+    //
+    // Milestone 5: external maps are resampled to working resolution ONCE
+    // here (any input resolution ≥1×1 accepted, bilinear on metadata only)
+    // so Stage 1 can consume flatten/edge guidance via the per-pixel
+    // effective suppress grid. When texture_suppress == 0 and no maps are
+    // present, suppress is None and Stage 1 runs the pre-M5 path
+    // bit-for-bit.
+    let edge_work = resize::resize_map_to(&maps.edge_map, work.width, work.height);
+    let imp_work = resize::resize_map_to(&maps.importance_map, work.width, work.height);
+    let flatten_work = resize::resize_map_to(&maps.flatten_map, work.width, work.height);
+    let suppress = preprocess::effective_suppress(
+        config.texture_suppress,
+        flatten_work.as_ref(),
+        edge_work.as_ref(),
+        work.width,
+        work.height,
+    );
+
     let (lab_raw, alpha) = preprocess::to_oklab_and_alpha(&work);
     let r_eff = if config.kuwahara_radius == 0 {
         0
@@ -114,21 +135,34 @@ pub fn convert(
         let scaled = (config.kuwahara_radius as f32 * (stride / 8.0).max(1.0)).round() as u32;
         scaled.clamp(1, 5)
     };
-    let lab = preprocess::kuwahara(&lab_raw, &alpha, r_eff);
+    let lab_flat = preprocess::kuwahara(&lab_raw, &alpha, r_eff, suppress.as_ref());
+    // Stage 1b (Milestone 5): edge-aware bilateral relax on high-suppress
+    // pixels clumps foliage speckle into 2–3 tone clusters. Explicit
+    // radius 0 is a user crispness opt-out and wins over the relax pass.
+    let lab = if config.kuwahara_radius > 0 {
+        match suppress.as_ref() {
+            Some(s) => preprocess::texture_relax(&lab_flat, &alpha, s),
+            None => lab_flat,
+        }
+    } else {
+        lab_flat
+    };
 
-    // Stage 2: XDoG + polarity + importance, then blend external maps
-    // (supplied at input resolution, resampled to working resolution;
-    // when Stage 0 did not downscale the two resolutions coincide).
-    let mut analysis = analysis::analyze(&lab, &alpha, stride);
-    let neural_edge = maps
-        .edge_map
-        .as_ref()
-        .map(|m| analysis::resample_nearest(m, work.width, work.height));
-    let neural_imp = maps
-        .importance_map
-        .as_ref()
-        .map(|m| analysis::resample_nearest(m, work.width, work.height));
-    analysis::blend_external(&mut analysis, neural_edge.as_ref(), neural_imp.as_ref());
+    // Stage 2: XDoG + polarity + importance with the Milestone 5 clutter
+    // gate, then blend the (already working-resolution) external maps.
+    let mut analysis = analysis::analyze_textured(
+        &lab,
+        &alpha,
+        stride,
+        config.texture_suppress,
+        flatten_work.as_ref(),
+    );
+    analysis::blend_external(
+        &mut analysis,
+        edge_work.as_ref(),
+        imp_work.as_ref(),
+        flatten_work.as_ref(),
+    );
 
     // Stage 3: polarity-aware non-average medoid seeding.
     let seeds = sampling::seed_cells(
@@ -308,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn external_maps_plumb_through_at_input_resolution() {
+    fn external_maps_plumb_through_at_any_resolution() {
         let img = Grid::new(16, 16, Srgb8::rgb(200, 40, 40)).expect("grid");
         let cfg = PipelineConfig {
             target_width: Some(8),
@@ -316,20 +350,25 @@ mod tests {
             debug: true,
             ..PipelineConfig::default()
         };
+        // Maps at 4x4 against a 16x16 image: accepted and bilinearly
+        // resampled to working resolution (Milestone 5).
         let maps = ExternalMaps {
-            edge_map: Some(Grid::new(16, 16, 0.9f32).expect("grid")),
-            importance_map: Some(Grid::new(16, 16, 0.2f32).expect("grid")),
+            edge_map: Some(Grid::new(4, 4, 0.9f32).expect("grid")),
+            importance_map: Some(Grid::new(4, 4, 0.2f32).expect("grid")),
+            flatten_map: Some(Grid::new(2, 2, 0.1f32).expect("grid")),
         };
         let r = convert(&img, &cfg, &maps).expect("with maps ok");
         let d = r.debug.expect("debug on");
-        // Blended edge: max(0.9, 0.35·xdog) = 0.9 everywhere.
+        // Blended edge: flatten is Some, so the spatially-varying floor
+        // branch applies: max(0.9, clutter_gated_xdog·(1−0.85·0.1)) = 0.9
+        // everywhere on this flat image (xdog = 0).
         assert!(d.edge_map.data.iter().all(|v| (*v - 0.9).abs() < 1e-6));
-        // Importance remap: 0.2 -> 0.15+0.4·0.2 = 0.23.
+        // Smooth importance remap: 0.2 -> 0.12 + (0.2/0.3)·0.16 = 0.22667.
         assert!(d
             .importance_map
             .data
             .iter()
-            .all(|v| (*v - 0.23).abs() < 1e-6));
+            .all(|v| (*v - 0.226_666_68).abs() < 1e-5));
     }
 
     #[test]
@@ -378,13 +417,31 @@ mod tests {
 
     #[test]
     fn bad_maps_are_rejected_before_not_implemented() {
+        // Zero-sized map (hand-built Grid literal) is a shape error.
         let maps = ExternalMaps {
-            edge_map: Some(Grid::new(2, 2, 0.5).expect("grid dims validated")),
+            edge_map: Some(Grid {
+                width: 0,
+                height: 2,
+                data: Vec::new(),
+            }),
             importance_map: None,
+            flatten_map: None,
         };
         assert!(matches!(
             convert(&tiny_input(), &PipelineConfig::default(), &maps),
             Err(KansoError::DimensionMismatch(_))
+        ));
+        // NaN in any map is rejected before processing.
+        let mut data = vec![0.5f32; 16];
+        data[0] = f32::NAN;
+        let nan_maps = ExternalMaps {
+            edge_map: None,
+            importance_map: None,
+            flatten_map: Some(Grid::from_vec(4, 4, data).expect("grid")),
+        };
+        assert!(matches!(
+            convert(&tiny_input(), &PipelineConfig::default(), &nan_maps),
+            Err(KansoError::InvalidConfig(_))
         ));
     }
 

@@ -1,7 +1,9 @@
 //! Synthetic Convert-Bench fixtures: deterministic 512x512 torture images
 //! plus a JSON manifest. Every generator is a pure function of pixel
 //! coordinates (pixel centers at `x + 0.5`), so regeneration is bit-identical
-//! on every machine with no RNG at all.
+//! on every machine with no RNG at all. The Milestone 5 foliage fixture adds
+//! a coordinate hash ([`speckle_hash`]) for leaf speckle — still a pure
+//! function of `(x, y)`, never a seeded RNG stream.
 
 use std::path::Path;
 
@@ -27,7 +29,7 @@ pub struct ManifestEntry {
     pub description: String,
 }
 
-/// The 4 canonical Milestone-1 fixtures.
+/// The canonical fixtures (Milestones 1 + 5).
 pub fn entries() -> Vec<ManifestEntry> {
     vec![
         ManifestEntry {
@@ -82,6 +84,19 @@ pub fn entries() -> Vec<ManifestEntry> {
                 "transparent background AA star with supersampled alpha edges and dark outline ring"
                     .to_string(),
         },
+        ManifestEntry {
+            id: "foliage_landscape".to_string(),
+            file: "foliage_landscape.png".to_string(),
+            category: "synthetic-photo".to_string(),
+            width: SIZE,
+            height: SIZE,
+            target_width: 64,
+            target_height: 64,
+            palette_size: 16,
+            description:
+                "layered landscape: sky gradient, distant hill, dense multi-tone leaf-speckle tree canopy, grass foreground and a crisp wooden signpost (Milestone 5 texture-clumping torture test)"
+                    .to_string(),
+        },
     ]
 }
 
@@ -114,6 +129,7 @@ pub fn generate_all(dir: &Path) -> Result<Vec<ManifestEntry>, String> {
             "concentric_rings" => concentric_rings(),
             "gradient_silhouette" => gradient_silhouette(),
             "alpha_sprite_star" => alpha_sprite_star(),
+            "foliage_landscape" => foliage_landscape(),
             other => return Err(format!("unknown fixture id: {other}")),
         };
         let path = dir.join(&entry.file);
@@ -457,6 +473,208 @@ pub fn alpha_sprite_star() -> Grid<Srgb8> {
     })
 }
 
+/// Deterministic coordinate hash for leaf speckle (Milestone 5 fixture).
+/// SplitMix64-style finalizer over `(x, y)`: pure integer arithmetic, so the
+/// value is platform-identical everywhere and the fixture stays a pure
+/// function of pixel coordinates (no RNG stream, per the file contract).
+/// Constants are the standard SplitMix64 mixer multipliers.
+fn speckle_hash(x: u32, y: u32) -> u32 {
+    let mut z = (x as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        .wrapping_add(0x1656_6679_19E3_7797);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) & 0xFFFF_FFFF) as u32
+}
+
+/// Layered landscape torture test for Milestone 5 texture clumping: sky
+/// gradient, distant hill, a dense multi-tone leafy canopy (high-frequency
+/// 1–3px speckle in five leaf tones over shadow gaps), grass foreground and
+/// a crisp wooden signpost. The canopy is the "crisp confetti" trigger —
+/// pre-M5 every speckle survives flattening as a preserved detail; M5
+/// clumps it into 2–3 tone clusters while the signpost outline (drawn
+/// last, hard-edged) must stay razor sharp.
+pub fn foliage_landscape() -> Grid<Srgb8> {
+    // Sky: 4-stop Oklab ramp (pale zenith → warm horizon), same stop-lerp
+    // idiom as gradient_silhouette.
+    let sky_stops_rgb: [(f32, Srgb8); 4] = [
+        (0.0, Srgb8::rgb(94, 156, 220)),
+        (0.45, Srgb8::rgb(150, 195, 238)),
+        (0.8, Srgb8::rgb(214, 232, 244)),
+        (1.0, Srgb8::rgb(246, 238, 214)),
+    ];
+    let sky_stops: Vec<(f32, Oklab)> = sky_stops_rgb
+        .iter()
+        .map(|(t, c)| (*t, Oklab::from_srgb8(c)))
+        .collect();
+    // Distant hill: smooth blue-green ridge polygon across the frame.
+    let mut hill: Vec<(f32, f32)> = Vec::with_capacity(26);
+    for i in 0..25 {
+        let hx = i as f32 * (SIZE as f32 / 24.0);
+        let hy = 205.0 + 14.0 * (hx * 0.011).sin() + 8.0 * (hx * 0.031 + 1.7).sin();
+        hill.push((hx, hy));
+    }
+    hill.push((512.0, 300.0));
+    hill.push((0.0, 300.0));
+    let hill_col = Srgb8::rgb(104, 142, 118);
+    // Five leaf tones (sunlit → shadow) with strong L spread so XDoG sees
+    // the speckle as real edges — exactly the confetti trigger.
+    const LEAF_TONES: [Srgb8; 5] = [
+        Srgb8 {
+            r: 44,
+            g: 92,
+            b: 32,
+            a: 255,
+        },
+        Srgb8 {
+            r: 66,
+            g: 128,
+            b: 40,
+            a: 255,
+        },
+        Srgb8 {
+            r: 96,
+            g: 164,
+            b: 54,
+            a: 255,
+        },
+        Srgb8 {
+            r: 128,
+            g: 196,
+            b: 72,
+            a: 255,
+        },
+        Srgb8 {
+            r: 30,
+            g: 64,
+            b: 26,
+            a: 255,
+        },
+    ];
+    let shadow_gap = Srgb8::rgb(22, 44, 20);
+    let trunk = Srgb8::rgb(96, 66, 38);
+    // Grass: two greens at blocky-hash scale (2px cells read as tufts).
+    let grass_a = Srgb8::rgb(88, 150, 62);
+    let grass_b = Srgb8::rgb(64, 118, 48);
+    let grass_dark = Srgb8::rgb(48, 92, 36);
+    // Signpost: post + two boards, wood-tone banding.
+    let wood_dark = Srgb8::rgb(112, 76, 44);
+    let wood_mid = Srgb8::rgb(146, 102, 60);
+    let wood_light = Srgb8::rgb(178, 132, 80);
+    let post: [(f32, f32); 4] = [
+        (356.0, 330.0),
+        (372.0, 330.0),
+        (374.0, 492.0),
+        (354.0, 492.0),
+    ];
+    let board_top: [(f32, f32); 4] = [
+        (318.0, 336.0),
+        (428.0, 336.0),
+        (428.0, 362.0),
+        (318.0, 362.0),
+    ];
+    let board_bot: [(f32, f32); 4] = [
+        (330.0, 372.0),
+        (414.0, 372.0),
+        (414.0, 396.0),
+        (330.0, 396.0),
+    ];
+    build_grid(move |px, py, x, y| {
+        // Sky gradient over the top band.
+        let horizon = 252.0;
+        let frac = (py / horizon).clamp(0.0, 1.0);
+        let mut lab = sky_stops
+            .last()
+            .map(|s| s.1)
+            .unwrap_or(Oklab::from_srgb8(&Srgb8::WHITE));
+        for w in sky_stops.windows(2) {
+            let (t0, c0) = w[0];
+            let (t1, c1) = w[1];
+            if frac <= t1 {
+                let t = if t1 > t0 {
+                    ((frac - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                lab = c0.lerp(&c1, t);
+                break;
+            }
+        }
+        let mut c = lab.to_srgb8(255);
+        if point_in_polygon(px, py, &hill) {
+            c = hill_col;
+        }
+        // Ground / grass foreground (bottom ~45%): blocky 2px hash tufts.
+        if py >= 300.0 {
+            let h = speckle_hash(x / 2, y / 2);
+            c = match h % 10 {
+                0..=6 => grass_a,
+                7..=8 => grass_b,
+                _ => grass_dark,
+            };
+            // Slight vertical darkening toward the bottom edge.
+            if y > 470 && h.is_multiple_of(3) {
+                c = grass_dark;
+            }
+        }
+        // Tree: trunk under the canopy, then two overlapping canopy
+        // ellipses filled with 1px leaf speckle + shadow gaps. Canopy
+        // interior speckle uses the raw (x, y) hash at 1px scale — the
+        // confetti trigger. A darker rim (ellipse band) gives the canopy
+        // a readable outer silhouette against sky/hill.
+        let in_ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| {
+            let ex = (px - cx) / rx;
+            let ey = (py - cy) / ry;
+            ex * ex + ey * ey < 1.0
+        };
+        let in_trunk = (352.0..=368.0).contains(&px) && (250.0..=492.0).contains(&py);
+        if in_trunk {
+            c = trunk;
+        }
+        let in_canopy =
+            in_ellipse(300.0, 185.0, 185.0, 118.0) || in_ellipse(415.0, 230.0, 105.0, 82.0);
+        if in_canopy {
+            let h = speckle_hash(x, y);
+            let h2 = speckle_hash(x ^ 0x5A3C, y ^ 0x2B71);
+            c = if h.is_multiple_of(9) {
+                shadow_gap
+            } else {
+                LEAF_TONES[(h2 % 5) as usize]
+            };
+            // Rim shading: outer ellipse band darker (shadow side).
+            let ex = (px - 300.0) / 185.0;
+            let ey = (py - 185.0) / 118.0;
+            if ex * ex + ey * ey > 0.82 && !h.is_multiple_of(4) {
+                c = shadow_gap;
+            }
+        }
+        // Signpost drawn last (hard edges must survive clumping).
+        if point_in_polygon(px, py, &post) {
+            c = if (y / 8) % 3 == 0 {
+                wood_dark
+            } else {
+                wood_mid
+            };
+        }
+        if point_in_polygon(px, py, &board_top) {
+            c = if (y / 5) % 3 == 0 {
+                wood_light
+            } else {
+                wood_mid
+            };
+        }
+        if point_in_polygon(px, py, &board_bot) {
+            c = if (y / 5) % 3 == 0 {
+                wood_mid
+            } else {
+                wood_light
+            };
+        }
+        c
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,10 +690,53 @@ mod tests {
             concentric_rings(),
             gradient_silhouette(),
             alpha_sprite_star(),
+            foliage_landscape(),
         ] {
             assert_eq!((g.width, g.height), (512, 512));
             assert_eq!(g.data.len(), 262_144);
         }
+    }
+
+    #[test]
+    fn foliage_sky_canopy_signpost_probes() {
+        let g = foliage_landscape();
+        // Sky: blue-dominant at the top.
+        let sky = px(&g, 60, 30);
+        assert!(sky.b > sky.r, "sky should be blue-dominant: {sky:?}");
+        // Canopy interior (300,185) is leaf speckle: green-dominant and
+        // one of the five leaf tones or a shadow gap.
+        let canopy = px(&g, 300, 185);
+        assert!(
+            canopy.g > canopy.r && canopy.g > canopy.b,
+            "canopy should be green-dominant: {canopy:?}"
+        );
+        // Signpost board interior: warm wood tone.
+        let board = px(&g, 364, 349);
+        assert!(
+            board.r > board.g && board.g > board.b,
+            "signpost board should be warm wood: {board:?}"
+        );
+        // Grass foreground: green-dominant.
+        let grass = px(&g, 100, 480);
+        assert!(
+            grass.g > grass.r && grass.g > grass.b,
+            "grass should be green-dominant: {grass:?}"
+        );
+        // Speckle hash: pure function (same input → same output) and the
+        // canopy actually varies (confetti trigger present).
+        assert_eq!(speckle_hash(17, 23), speckle_hash(17, 23));
+        let mut seen = std::collections::BTreeSet::new();
+        for y in 150..220u32 {
+            for x in 250..350u32 {
+                let p = px(&g, x, y);
+                seen.insert((p.r, p.g, p.b));
+            }
+        }
+        assert!(
+            seen.len() >= 5,
+            "canopy speckle should use multiple tones, saw {}",
+            seen.len()
+        );
     }
 
     #[test]

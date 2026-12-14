@@ -3,9 +3,11 @@ import { Viewport, type DebugLayer, type ViewMode } from './components/Viewport'
 import { ControlPanel } from './components/ControlPanel';
 import { decodeImage, downloadBlob, encodePng, paletteGplText, paletteHexText, upscaleNN } from './lib/image';
 import type {
+  AiStatus,
   DebugBuffers,
   PalettePreset,
   PipelineConfig,
+  SceneChip,
   SourceImage,
   WorkerResponse,
 } from './lib/types';
@@ -18,7 +20,7 @@ const SAMPLES = [
 ];
 
 const DEBUG_LAYER_KEYS: Record<
-  Exclude<DebugLayer, 'final'>,
+  Exclude<DebugLayer, 'final' | 'semantic'>,
   'flattened' | 'edge' | 'importance' | 'protection' | 'preCleanup'
 > = {
   flattened: 'flattened',
@@ -49,6 +51,17 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  // Milestone 5 AI Scene Assist state.
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [aiStrength, setAiStrength] = useState(0.7);
+  const [aiStatus, setAiStatus] = useState<AiStatus>({ state: 'idle' });
+  const [sceneChips, setSceneChips] = useState<SceneChip[]>([]);
+  const [aiMs, setAiMs] = useState<number | null>(null);
+  const [aiCached, setAiCached] = useState(false);
+  const [semanticImage, setSemanticImage] = useState<ImageData | null>(null);
+  const semanticOverlaysRef = useRef(new Map<string, ImageData>());
+  const aiEnabledRef = useRef(false);
+  const aiStrengthRef = useRef(0.7);
   const debugCacheRef = useRef<{ key: string; buffers: DebugBuffers } | null>(null);
 
   // Boot: spawn worker, fetch default config + presets (via worker init +
@@ -65,6 +78,30 @@ export function App() {
         // Configs/presets come from Rust helpers exposed through the
         // worker module's init path (see requestMeta below).
         requestMeta();
+        return;
+      }
+      // Milestone 5 AI channels (checked before stale-id filtering).
+      if (msg.type === 'ai-status') {
+        setAiStatus(msg.status);
+        return;
+      }
+      if (msg.type === 'ai-maps') {
+        const current = sourceRef.current;
+        if (!current || msg.imageId !== current.id) return;
+        const overlay = new ImageData(
+          new Uint8ClampedArray(msg.overlay.slice(0)),
+          msg.overlayW,
+          msg.overlayH,
+        );
+        semanticOverlaysRef.current.set(msg.imageId, overlay);
+        setSemanticImage(overlay);
+        setSceneChips(msg.chips);
+        setAiMs(msg.ms);
+        setAiCached(msg.cached);
+        // Maps are now available worker-side: reconvert so the effect
+        // picks them up (worker substitutes cached maps by imageId).
+        const cfg = configRef.current;
+        if (cfg && current) runConvert(current, cfg, debugLayer !== 'final' && debugLayer !== 'semantic');
         return;
       }
       if (msg.type === 'error') {
@@ -127,7 +164,10 @@ export function App() {
     w.addEventListener('message', onMsg);
     w.postMessage({ type: 'meta' });
     // Auto-load the first sample so the studio is alive on first paint.
-    void loadSource(SAMPLES[0].file, SAMPLES[0].label, true);
+    // NOTE: must use the `samples/` prefix like the header buttons —
+    // a bare filename hits Vite's SPA fallback (200 text/html), which
+    // createImageBitmap cannot decode.
+    void loadSource(`samples/${SAMPLES[0].file}`, SAMPLES[0].label, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -147,12 +187,17 @@ export function App() {
         {
           type: 'convert',
           id,
+          imageId: src.id,
           rgba: rgbaCopy,
           width: src.width,
           height: src.height,
           configJson: JSON.stringify(effective),
-          extEdge: null, // M5 ONNX injection point
+          // Worker substitutes cached semantic maps by imageId when AI is
+          // on; explicit maps stay null on the main thread (Milestone 5).
+          extEdge: null,
           extImp: null,
+          extFlatten: null,
+          aiStrength: aiStrengthRef.current,
         },
         [rgbaCopy],
       );
@@ -165,7 +210,9 @@ export function App() {
     if (!source || !config) return;
     sourceRef.current = source;
     configRef.current = config;
-    const wantDebug = debugLayer !== 'final';
+    // Semantic layer is served from App state (worker overlay), never
+    // from Rust debug buffers.
+    const wantDebug = debugLayer !== 'final' && debugLayer !== 'semantic';
     if (wantDebug) {
       const cached = debugCacheRef.current;
       if (cached && cached.key === configKey(config)) {
@@ -181,7 +228,7 @@ export function App() {
     lastKeyRef.current = configKey({ ...config, debug: false });
     runConvert(source, config, wantDebug);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source, config, debugLayer]);
+  }, [source, config, debugLayer, aiStrength]);
 
   const lastKeyRef = useRef('');
 
@@ -193,10 +240,64 @@ export function App() {
       setDebug(null);
       debugCacheRef.current = null;
       setDebugLayer('final');
+      // Milestone 5: fresh identity ⇒ fresh semantic overlay/chips; if AI
+      // is on, segment this image once (worker side-channel, copy sent).
+      setSceneChips([]);
+      setAiMs(null);
+      setAiCached(false);
+      setSemanticImage(semanticOverlaysRef.current.get(src.id) ?? null);
+      if (aiEnabledRef.current) {
+        const copy = src.rgba.buffer.slice(0) as ArrayBuffer;
+        workerRef.current?.postMessage(
+          { type: 'ai-image', imageId: src.id, rgba: copy, width: src.width, height: src.height },
+          [copy],
+        );
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
+
+  // --- Milestone 5 AI handlers ---
+  const onAiToggle = useCallback((enabled: boolean) => {
+    setAiEnabled(enabled);
+    aiEnabledRef.current = enabled;
+    const w = workerRef.current;
+    if (!w) return;
+    w.postMessage({ type: 'ai-set-enabled', enabled });
+    if (enabled && sourceRef.current) {
+      const src = sourceRef.current;
+      const copy = src.rgba.buffer.slice(0) as ArrayBuffer;
+      w.postMessage(
+        { type: 'ai-image', imageId: src.id, rgba: copy, width: src.width, height: src.height },
+        [copy],
+      );
+    }
+  }, []);
+
+  const onAiStrength = useCallback((v: number) => {
+    setAiStrength(v);
+    aiStrengthRef.current = v;
+  }, []);
+
+  const onAiClearCache = useCallback(() => {
+    workerRef.current?.postMessage({ type: 'ai-clear-cache' });
+    setSceneChips([]);
+    setAiMs(null);
+    setAiCached(false);
+    setSemanticImage(null);
+    semanticOverlaysRef.current.clear();
+  }, []);
+
+  const onAiLoadLocal = useCallback(
+    async (file: File) => {
+      const bytes = await file.arrayBuffer();
+      setAiEnabled(true);
+      aiEnabledRef.current = true;
+      workerRef.current?.postMessage({ type: 'ai-load-local-model', bytes }, [bytes]);
+    },
+    [],
+  );
 
   const onProfile = useCallback(
     (profile: string) => {
@@ -231,6 +332,11 @@ export function App() {
 
   // --- right-pane image (final or debug layer) ---
   const rightImage = useMemo<ImageData | null>(() => {
+    // Semantic (AI) layer: worker overlay from App state, NN-upscaled by
+    // the viewport renderer (chunky blocks are desired at 128×128).
+    if (debugLayer === 'semantic') {
+      return semanticImage;
+    }
     if (debugLayer !== 'final' && debug) {
       const key = DEBUG_LAYER_KEYS[debugLayer];
       const buf = debug[key];
@@ -246,7 +352,7 @@ export function App() {
       return new ImageData(new Uint8ClampedArray(resultRgba.slice(0)), resultSize.w, resultSize.h);
     }
     return null;
-  }, [debugLayer, debug, resultRgba, resultSize]);
+  }, [debugLayer, debug, resultRgba, resultSize, semanticImage]);
 
   const rightLabel = useMemo(() => {
     if (!rightImage) return '';
@@ -380,6 +486,7 @@ export function App() {
             showGrid={showGrid}
             onToggleGrid={() => setShowGrid((g) => !g)}
             busy={busy}
+            aiEnabled={aiEnabled}
           />
           {dragOver && (
             <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-amber-400/10 text-lg font-semibold text-amber-200">
@@ -403,6 +510,16 @@ export function App() {
               onExport1x={() => void exportPng(1)}
               onExportUpscaled={(s) => void exportPng(s)}
               onExportPalette={exportPalette}
+              aiEnabled={aiEnabled}
+              onAiToggle={onAiToggle}
+              aiStrength={aiStrength}
+              onAiStrength={onAiStrength}
+              aiStatus={aiStatus}
+              sceneChips={sceneChips}
+              aiMs={aiMs}
+              aiCached={aiCached}
+              onAiClearCache={onAiClearCache}
+              onAiLoadLocal={(f) => void onAiLoadLocal(f)}
             />
           ) : (
             <div class="p-4 text-sm text-neutral-500">Loading engine…</div>

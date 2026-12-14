@@ -31,8 +31,8 @@ struct Cli {
 enum Command {
     /// Convert an image (or a directory of images, in parallel) to pixel art.
     Convert {
-        /// Input image path, or a directory (batch mode: every `.png`
-        /// inside is converted into the output directory).
+        /// Input image path, or a directory (batch mode: every
+        /// PNG/JPG/WebP inside is converted into the output directory).
         input: PathBuf,
         /// Output image path (file mode) or directory (batch mode).
         #[arg(short, long)]
@@ -192,29 +192,52 @@ fn run_batch(
     for entry in rd {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", input_dir.display()))?;
         let path = entry.path();
-        let is_png = path
-            .extension()
-            .map(|ext| ext.eq_ignore_ascii_case("png"))
-            .unwrap_or(false);
-        if is_png && path.is_file() {
+        let is_image = path.extension().is_some_and(|ext| {
+            let e = ext.to_string_lossy().to_ascii_lowercase();
+            matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp")
+        });
+        if is_image && path.is_file() {
             entries.push(path);
         }
     }
     entries.sort();
     if entries.is_empty() {
-        return Err(format!("no .png images found in {}", input_dir.display()));
+        return Err(format!(
+            "no .png/.jpg/.jpeg/.webp images found in {}",
+            input_dir.display()
+        ));
     }
     let total = entries.len();
-    let results: Vec<(PathBuf, Result<(), String>)> = entries
-        .par_iter()
+    // Deterministic output naming: same-stem inputs with different
+    // extensions (photo.png + photo.jpg) would collide on photo.png —
+    // later ones (sorted order) get _2, _3, … suffixes.
+    let mut used: Vec<String> = Vec::new();
+    let planned: Vec<(PathBuf, PathBuf)> = entries
+        .iter()
         .map(|input| {
             let stem = input
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "image".to_string());
-            let out_path = output_dir.join(format!("{stem}.png"));
+            let mut name = format!("{stem}.png");
+            let mut n = 2u32;
+            while used.contains(&name) {
+                name = format!("{stem}_{n}.png");
+                n += 1;
+            }
+            used.push(name.clone());
+            (input.clone(), output_dir.join(name))
+        })
+        .collect();
+    let results: Vec<(PathBuf, Result<(), String>)> = planned
+        .par_iter()
+        .map(|(input, out_path)| {
+            let stem = input
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".to_string());
             let dbg = debug_dir.map(|d| d.join(&stem));
-            let r = convert_one(input, &out_path, config, scale, dbg.as_deref());
+            let r = convert_one(input, out_path, config, scale, dbg.as_deref());
             (input.clone(), r)
         })
         .collect();

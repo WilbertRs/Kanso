@@ -5,3 +5,6 @@ dist/
 *.pdb
 .idea/
 .vscode/
+apps/web/src/wasm-pkg/
+apps/web/node_modules/
+apps/web/dist/

@@ -215,45 +215,65 @@ impl<T> Grid<T> {
 }
 
 /// Optional per-pixel maps injected from outside the core (e.g. ONNX edge /
-/// saliency outputs; CLAUDE.md invariant 5: AI provides maps only, never
-/// pixels). `None` means "compute this map with the pure-math path".
+/// saliency / segmentation outputs; CLAUDE.md invariant 5: AI provides maps
+/// only, never pixels). `None` means "compute this map with the pure-math
+/// path".
+///
+/// Maps may be supplied at **any resolution ≥1×1** (e.g. a SegFormer-style
+/// model emitting 128×128 maps for a 512×512 photo): [`crate::convert`]
+/// bilinearly resamples each present map to the working resolution before
+/// any stage consumes it. Bilinear is used only for these metadata maps,
+/// never for image/cell colours (invariant 2).
 #[derive(Clone, Debug, Default)]
 pub struct ExternalMaps {
-    /// Optional edge-strength map in `[0.0, 1.0]`, input resolution.
+    /// Optional edge-strength map in `[0.0, 1.0]`, any resolution ≥1×1.
     pub edge_map: Option<Grid<f32>>,
-    /// Optional importance/saliency map in `[0.0, 1.0]`, input resolution.
+    /// Optional importance/saliency map in `[0.0, 1.0]`, any resolution ≥1×1.
     pub importance_map: Option<Grid<f32>>,
+    /// Optional texture-flattening guidance in `[0.0, 1.0]`, any resolution
+    /// ≥1×1: 0 = preserve crisp internal detail, 1 = homogeneous texture
+    /// (foliage, grass, water) safe to clump into bold colour blocks. Carved
+    /// to ~0 along semantic boundaries by the map provider so outer
+    /// silhouettes stay razor sharp while interiors clump.
+    pub flatten_map: Option<Grid<f32>>,
 }
 
 impl ExternalMaps {
-    /// Validate that any present map matches `w`×`h` and contains only
-    /// finite values in `[0.0, 1.0]`. Returns
-    /// [`KansoError::DimensionMismatch`] on shape problems and
-    /// [`KansoError::InvalidConfig`] on non-finite or out-of-range values
-    /// (NaN/inf would silently poison every downstream weighted sum, and
-    /// values outside `[0.0, 1.0]` violate the normalized-map contract
-    /// that pipeline stages rely on).
-    pub fn validate_against(&self, w: u32, h: u32) -> Result<(), KansoError> {
-        Self::validate_one("edge_map", &self.edge_map, w, h)?;
-        Self::validate_one("importance_map", &self.importance_map, w, h)?;
+    /// Validate that any present map is at least 1×1, internally consistent
+    /// (`data.len() == width * height` for its *own* dims), and contains only
+    /// finite values in `[0.0, 1.0]`. The map's resolution is **not** checked
+    /// against `w`×`h` — external maps may be arbitrary resolution and are
+    /// resampled to the working resolution inside [`crate::convert`]; the
+    /// parameters are retained so callers keep passing the image dims for
+    /// context/diagnostics. Returns [`KansoError::DimensionMismatch`] on
+    /// shape problems and [`KansoError::InvalidConfig`] on non-finite or
+    /// out-of-range values (NaN/inf would silently poison every downstream
+    /// weighted sum, and values outside `[0.0, 1.0]` violate the
+    /// normalized-map contract that pipeline stages rely on).
+    pub fn validate_against(&self, _w: u32, _h: u32) -> Result<(), KansoError> {
+        Self::validate_one("edge_map", &self.edge_map)?;
+        Self::validate_one("importance_map", &self.importance_map)?;
+        Self::validate_one("flatten_map", &self.flatten_map)?;
         Ok(())
     }
 
-    fn validate_one(name: &str, map: &Option<Grid<f32>>, w: u32, h: u32) -> Result<(), KansoError> {
+    fn validate_one(name: &str, map: &Option<Grid<f32>>) -> Result<(), KansoError> {
         if let Some(grid) = map {
-            if grid.width != w || grid.height != h {
+            if grid.width == 0 || grid.height == 0 {
                 return Err(KansoError::DimensionMismatch(format!(
-                    "{name} is {}x{}, expected {w}x{h}",
+                    "{name} is {}x{}, expected at least 1x1",
                     grid.width, grid.height
                 )));
             }
-            // Also guard the internal invariant in case a caller hand-built
-            // a Grid with a short buffer (fields are public).
-            let expected = (w as usize).saturating_mul(h as usize);
+            // Guard the internal invariant in case a caller hand-built a
+            // Grid with a short buffer (fields are public).
+            let expected = (grid.width as usize).saturating_mul(grid.height as usize);
             if grid.data.len() != expected {
                 return Err(KansoError::DimensionMismatch(format!(
-                    "{name} has {} elements, expected {expected} for {w}x{h}",
-                    grid.data.len()
+                    "{name} has {} elements, expected {expected} for {}x{}",
+                    grid.data.len(),
+                    grid.width,
+                    grid.height
                 )));
             }
             if let Some(pos) = grid.data.iter().position(|v| !v.is_finite()) {
@@ -460,16 +480,46 @@ mod tests {
     }
 
     #[test]
-    fn validate_against_rejects_dim_mismatch_and_nan() {
+    fn validate_against_rejects_bad_maps_but_accepts_any_resolution() {
         let none = ExternalMaps::default();
         assert!(none.validate_against(4, 4).is_ok());
 
-        let wrong = ExternalMaps {
+        // Arbitrary resolution is accepted (Milestone 5): a 128x128 semantic
+        // map against a 512x512 image validates; core resamples it later.
+        let small = ExternalMaps {
             edge_map: Some(Grid::new(2, 2, 0.5).expect("test grid")),
             importance_map: None,
+            flatten_map: Some(Grid::new(128, 128, 0.85).expect("test grid")),
+        };
+        assert!(small.validate_against(512, 512).is_ok());
+
+        // Zero-sized map (hand-built Grid literal) is still a shape error.
+        let zero = ExternalMaps {
+            edge_map: Some(Grid {
+                width: 0,
+                height: 4,
+                data: Vec::new(),
+            }),
+            importance_map: None,
+            flatten_map: None,
         };
         assert!(matches!(
-            wrong.validate_against(4, 4),
+            zero.validate_against(4, 4),
+            Err(KansoError::DimensionMismatch(_))
+        ));
+
+        // Hand-built grid whose buffer disagrees with its own dims.
+        let short = ExternalMaps {
+            edge_map: Some(Grid {
+                width: 4,
+                height: 4,
+                data: vec![0.5; 7],
+            }),
+            importance_map: None,
+            flatten_map: None,
+        };
+        assert!(matches!(
+            short.validate_against(4, 4),
             Err(KansoError::DimensionMismatch(_))
         ));
 
@@ -478,18 +528,21 @@ mod tests {
         let nan_map = ExternalMaps {
             edge_map: None,
             importance_map: Some(Grid::from_vec(4, 4, nan_data).unwrap()),
+            flatten_map: None,
         };
         assert!(nan_map.validate_against(4, 4).is_err());
 
         let inf_map = ExternalMaps {
             edge_map: Some(Grid::new(4, 4, f32::INFINITY).expect("test grid")),
             importance_map: None,
+            flatten_map: None,
         };
         assert!(inf_map.validate_against(4, 4).is_err());
 
         let good = ExternalMaps {
             edge_map: Some(Grid::new(4, 4, 0.25).expect("test grid")),
             importance_map: Some(Grid::new(4, 4, 1.0).expect("test grid")),
+            flatten_map: Some(Grid::new(3, 5, 0.0).expect("test grid")),
         };
         assert!(good.validate_against(4, 4).is_ok());
 
@@ -500,6 +553,7 @@ mod tests {
             let out_of_range = ExternalMaps {
                 edge_map: None,
                 importance_map: Some(Grid::from_vec(4, 4, bad_data).unwrap()),
+                flatten_map: None,
             };
             let err = out_of_range.validate_against(4, 4).unwrap_err();
             assert!(
@@ -515,6 +569,7 @@ mod tests {
         let bounds = ExternalMaps {
             edge_map: Some(Grid::new(4, 4, 0.0).expect("test grid")),
             importance_map: Some(Grid::new(4, 4, 1.0).expect("test grid")),
+            flatten_map: None,
         };
         assert!(bounds.validate_against(4, 4).is_ok());
     }

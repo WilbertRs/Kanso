@@ -11,5 +11,5 @@ path = "src/main.rs"
 [dependencies]
 kanso-core = { path = "../core" }
 clap.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["jpeg", "webp"] }
 rayon.workspace = true

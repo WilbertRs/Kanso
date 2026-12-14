@@ -11,6 +11,238 @@
 use crate::color::Srgb8;
 use crate::error::KansoError;
 
+// ---------------------------------------------------------------------------
+// Optional serde support (feature `serde`, off by default — the default
+// build stays zero-dependency). JSON encoding is designed for the JS bridge:
+// enums serialize as their `as_str()` strings (same spellings `parse`
+// accepts), PipelineConfig fields keep their Rust names, PaletteMode is a
+// tagged object, and custom palette colours are `#RRGGBB` hex strings (the
+// format the web UI's paste box and Lospec exports already produce).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "serde")]
+fn parse_hex_color(s: &str) -> Result<Srgb8, String> {
+    let t = s.trim().strip_prefix('#').unwrap_or_else(|| s.trim());
+    if t.len() != 6 {
+        return Err(format!("invalid hex colour \"{s}\" (expected #RRGGBB)"));
+    }
+    let v = u32::from_str_radix(t, 16).map_err(|_| format!("invalid hex colour \"{s}\""))?;
+    Ok(Srgb8::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+#[cfg(feature = "serde")]
+mod serde_impls {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    macro_rules! string_enum {
+        ($ty:ty, $name:literal) => {
+            impl Serialize for $ty {
+                fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                    ser.serialize_str(self.as_str())
+                }
+            }
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                    let s = String::deserialize(de)?;
+                    Self::parse(&s).map_err(serde::de::Error::custom)
+                }
+            }
+            const _: &str = $name;
+        };
+    }
+    string_enum!(PalettePreset, "PalettePreset");
+    string_enum!(Profile, "Profile");
+    string_enum!(DitherMode, "DitherMode");
+
+    impl Serialize for PaletteMode {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = ser.serialize_map(None)?;
+            match self {
+                PaletteMode::Synthesized => {
+                    m.serialize_entry("mode", "synthesized")?;
+                }
+                PaletteMode::Preset(p) => {
+                    m.serialize_entry("mode", "preset")?;
+                    m.serialize_entry("preset", p.as_str())?;
+                }
+                PaletteMode::Custom(colors) => {
+                    m.serialize_entry("mode", "custom")?;
+                    let hexes: Vec<String> = colors
+                        .iter()
+                        .map(|c| format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b))
+                        .collect();
+                    m.serialize_entry("colors", &hexes)?;
+                }
+            }
+            m.end()
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PaletteMode {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct Repr {
+                mode: String,
+                #[serde(default)]
+                preset: Option<String>,
+                #[serde(default)]
+                colors: Option<Vec<String>>,
+            }
+            let r = Repr::deserialize(de)?;
+            match r.mode.as_str() {
+                "synthesized" | "auto" => Ok(PaletteMode::Synthesized),
+                "preset" => {
+                    let name = r.preset.ok_or_else(|| {
+                        serde::de::Error::custom("preset palette needs \"preset\"")
+                    })?;
+                    PalettePreset::parse(&name)
+                        .map(PaletteMode::Preset)
+                        .map_err(serde::de::Error::custom)
+                }
+                "custom" => {
+                    let hexes = r.colors.ok_or_else(|| {
+                        serde::de::Error::custom("custom palette needs \"colors\"")
+                    })?;
+                    let mut out = Vec::with_capacity(hexes.len());
+                    for h in &hexes {
+                        out.push(parse_hex_color(h).map_err(serde::de::Error::custom)?);
+                    }
+                    Ok(PaletteMode::Custom(out))
+                }
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown palette mode \"{other}\""
+                ))),
+            }
+        }
+    }
+
+    impl Serialize for PipelineConfig {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = ser.serialize_map(Some(25))?;
+            m.serialize_entry("target_width", &self.target_width)?;
+            m.serialize_entry("target_height", &self.target_height)?;
+            m.serialize_entry("palette_size", &self.palette_size)?;
+            m.serialize_entry("profile", &self.profile)?;
+            m.serialize_entry("debug", &self.debug)?;
+            m.serialize_entry("dither", &self.dither)?;
+            m.serialize_entry("dither_strength", &self.dither_strength)?;
+            m.serialize_entry("w_smooth", &self.w_smooth)?;
+            m.serialize_entry("w_contour", &self.w_contour)?;
+            m.serialize_entry("repair_outline_gaps", &self.repair_outline_gaps)?;
+            m.serialize_entry("orphan_prune", &self.orphan_prune)?;
+            m.serialize_entry("aa_snap", &self.aa_snap)?;
+            m.serialize_entry("alpha_strict", &self.alpha_strict)?;
+            m.serialize_entry("kuwahara_radius", &self.kuwahara_radius)?;
+            m.serialize_entry("texture_suppress", &self.texture_suppress)?;
+            m.serialize_entry("importance_weight", &self.importance_weight)?;
+            m.serialize_entry("palette_merge_tau", &self.palette_merge_tau)?;
+            m.serialize_entry("refine_iterations", &self.refine_iterations)?;
+            m.serialize_entry("anti_jaggies", &self.anti_jaggies)?;
+            m.serialize_entry("sel_out", &self.sel_out)?;
+            m.serialize_entry("max_working_long_edge", &self.max_working_long_edge)?;
+            m.serialize_entry("edge_tau", &self.edge_tau)?;
+            m.serialize_entry("strong_edge_tau", &self.strong_edge_tau)?;
+            m.serialize_entry("hue_shift", &self.hue_shift)?;
+            m.serialize_entry("palette_mode", &self.palette_mode)?;
+            m.end()
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PipelineConfig {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct Repr {
+                #[serde(default)]
+                target_width: Option<u32>,
+                #[serde(default)]
+                target_height: Option<u32>,
+                palette_size: u32,
+                profile: Profile,
+                #[serde(default)]
+                debug: bool,
+                #[serde(default)]
+                dither: DitherMode,
+                #[serde(default = "default_one")]
+                dither_strength: f32,
+                #[serde(default)]
+                w_smooth: f32,
+                #[serde(default)]
+                w_contour: f32,
+                #[serde(default)]
+                repair_outline_gaps: bool,
+                #[serde(default = "default_true")]
+                orphan_prune: bool,
+                #[serde(default = "default_true")]
+                aa_snap: bool,
+                #[serde(default)]
+                alpha_strict: bool,
+                kuwahara_radius: u32,
+                // Milestone 5 backward compat: pre-M5 JSON has no
+                // texture_suppress; defaulting to 0.0 reproduces the exact
+                // pre-M5 Stage 1/2 behaviour (safeguard always on, no
+                // clutter gate) rather than silently enabling clumping.
+                #[serde(default)]
+                texture_suppress: f32,
+                importance_weight: f32,
+                palette_merge_tau: f32,
+                refine_iterations: u32,
+                #[serde(default)]
+                anti_jaggies: bool,
+                #[serde(default)]
+                sel_out: bool,
+                #[serde(default = "default_cap")]
+                max_working_long_edge: u32,
+                edge_tau: f32,
+                strong_edge_tau: f32,
+                #[serde(default)]
+                hue_shift: bool,
+                #[serde(default)]
+                palette_mode: PaletteMode,
+            }
+            fn default_one() -> f32 {
+                1.0
+            }
+            fn default_true() -> bool {
+                true
+            }
+            fn default_cap() -> u32 {
+                1024
+            }
+            let r = Repr::deserialize(de)?;
+            Ok(PipelineConfig {
+                target_width: r.target_width,
+                target_height: r.target_height,
+                palette_size: r.palette_size,
+                profile: r.profile,
+                debug: r.debug,
+                dither: r.dither,
+                dither_strength: r.dither_strength,
+                w_smooth: r.w_smooth,
+                w_contour: r.w_contour,
+                repair_outline_gaps: r.repair_outline_gaps,
+                orphan_prune: r.orphan_prune,
+                aa_snap: r.aa_snap,
+                alpha_strict: r.alpha_strict,
+                kuwahara_radius: r.kuwahara_radius,
+                texture_suppress: r.texture_suppress,
+                importance_weight: r.importance_weight,
+                palette_merge_tau: r.palette_merge_tau,
+                refine_iterations: r.refine_iterations,
+                anti_jaggies: r.anti_jaggies,
+                sel_out: r.sel_out,
+                max_working_long_edge: r.max_working_long_edge,
+                edge_tau: r.edge_tau,
+                strong_edge_tau: r.strong_edge_tau,
+                hue_shift: r.hue_shift,
+                palette_mode: r.palette_mode,
+            })
+        }
+    }
+}
+
 /// Named classic palettes usable as a fixed Stage 4 palette instead of
 /// Wu synthesis (see [`PaletteMode::Preset`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -178,10 +410,24 @@ pub struct PipelineConfig {
     pub w_contour: f32,
     /// Enable 1px contour gap repair (Stage 6d).
     pub repair_outline_gaps: bool,
+    /// Enable orphan/stray-pixel pruning (Stage 6a; on in all presets).
+    pub orphan_prune: bool,
+    /// Enable Oklab-triangle anti-AA snapping (Stage 6b; on in all presets).
+    pub aa_snap: bool,
     /// Binary alpha handling: threshold alpha instead of blending.
     pub alpha_strict: bool,
     /// Kuwahara flattening radius in Stage 1 (`0..=16`; 0/1 ≈ near-crisp).
     pub kuwahara_radius: u32,
+    /// Texture-clumping strength in `0.0..=1.0` (Milestone 5): scales how
+    /// aggressively busy organic texture (foliage, grass, gravel) is clumped
+    /// into bold colour blocks instead of preserved as crisp speckle.
+    /// `0.0` = crisp (centre-detail safeguard always on, Stage 2 clutter
+    /// gate off). Disabling the safeguard itself requires semantic
+    /// evidence (a flatten map lifting f_eff past 0.70) — the scalar alone
+    /// drives the relax pass and clutter gate, so pure-math line art is
+    /// never destroyed by the scalar. PhotoAbstract ships 0.65,
+    /// IllustrationCrisp 0.10, RetroConsole 0.50, SpriteSheet 0.0.
+    pub texture_suppress: f32,
     /// Weight of the importance map in palette synthesis weights
     /// (`w = 1 + α·importance`); finite, `>= 0`.
     pub importance_weight: f32,
@@ -223,20 +469,26 @@ impl PipelineConfig {
     /// Expand a [`Profile`] into a full config. Preset values follow
     /// ARCHITECTURE.md section 4, retuned in Milestone 3:
     ///
-    /// | profile | pal | kuw | imp | ref | dither | alpha | aj | sel | repair | mode |
-    /// |---|---|---|---|---|---|---|---|---|---|---|
-    /// | photo-abstract | 32 | 3 | 3.5 | 3 | none | off | on | off | on | synth |
-    /// | illustration-crisp | 24 | 1 | 3.0 | 2 | none | off | on | on | on | synth |
-    /// | retro-console | 16 | 1 | 2.0 | 2 | bayer | off | on | off | off | pico8 |
-    /// | sprite-sheet | 16 | 1 | 3.0 | 2 | none | on | on | on | on | synth |
+    /// | profile | pal | kuw | imp | ref | dither | alpha | aj | sel | repair | mode | tsupp |
+    /// |---|---|---|---|---|---|---|---|---|---|---|---|---|
+    /// | photo-abstract | 32 | 3 | 3.5 | 3 | none | off | on | off | on | synth | 0.65 |
+    /// | illustration-crisp | 24 | 1 | 3.0 | 2 | none | off | on | on | on | synth | 0.10 |
+    /// | retro-console | 16 | 1 | 2.0 | 2 | bayer | off | on | off | off | pico8 | 0.50 |
+    /// | sprite-sheet | 16 | 1 | 3.0 | 2 | none | on | on | on | on | synth | 0.0 |
     ///
     /// Rationale in brief: photo inputs need radius-3 flattening, the
     /// strongest importance pull (`3.5`), and 3 refinement sweeps;
     /// illustration keeps radius-1 crispness with a lower edge tau
     /// (stronger polarity response) and 2 sweeps; retro hard-snaps to
     /// PICO-8 with edge-gated Bayer to fake gradients; sprites need
-    /// strict binary alpha, gap repair and sel-out. All presets leave
-    /// target dimensions unset (`None`) and `debug` off.
+    /// strict binary alpha, gap repair and sel-out. Milestone 5 adds
+    /// `tsupp` (texture clumping): photos clump aggressively (0.65 —
+    /// safeguard off, relax pass on, foliage merges into 2–3 tone
+    /// clusters); illustration keeps 1px line art razor sharp (0.10
+    /// stays below the 0.5 safeguard-off threshold without AI maps);
+    /// retro keeps moderate clumping (0.50 — relax/clutter scaled, safeguard
+    /// intact without AI maps); sprites protect every pixel (0.0). All
+    /// presets leave target dimensions unset (`None`) and `debug` off.
     pub fn from_profile(profile: Profile) -> Self {
         #[allow(clippy::type_complexity)]
         let (
@@ -251,6 +503,7 @@ impl PipelineConfig {
             palette_merge_tau,
             palette_mode,
             edge_tau,
+            texture_suppress,
         ) = match profile {
             Profile::PhotoAbstract => (
                 32,
@@ -264,6 +517,7 @@ impl PipelineConfig {
                 0.035,
                 PaletteMode::Synthesized,
                 0.35,
+                0.65,
             ),
             Profile::IllustrationCrisp => (
                 24,
@@ -277,6 +531,7 @@ impl PipelineConfig {
                 0.035,
                 PaletteMode::Synthesized,
                 0.25,
+                0.10,
             ),
             Profile::RetroConsole => (
                 16,
@@ -290,6 +545,7 @@ impl PipelineConfig {
                 0.02,
                 PaletteMode::Preset(PalettePreset::Pico8),
                 0.35,
+                0.50,
             ),
             Profile::SpriteSheet => (
                 16,
@@ -303,6 +559,7 @@ impl PipelineConfig {
                 0.035,
                 PaletteMode::Synthesized,
                 0.35,
+                0.0,
             ),
         };
         PipelineConfig {
@@ -320,8 +577,11 @@ impl PipelineConfig {
             w_smooth: 0.02,
             w_contour: 0.05,
             repair_outline_gaps,
+            orphan_prune: true,
+            aa_snap: true,
             alpha_strict,
             kuwahara_radius,
+            texture_suppress,
             importance_weight,
             palette_merge_tau,
             refine_iterations,
@@ -426,6 +686,13 @@ impl PipelineConfig {
                 )));
             }
         }
+        // Texture clumping strength is a normalized 0..=1 factor.
+        if !self.texture_suppress.is_finite() || !(0.0..=1.0).contains(&self.texture_suppress) {
+            return Err(KansoError::InvalidConfig(format!(
+                "texture_suppress must be finite and in 0.0..=1.0, got {}",
+                self.texture_suppress
+            )));
+        }
         // Custom palettes must be non-empty and byte-indexable (<=256),
         // mirroring the synthesized palette_size bound.
         if let PaletteMode::Custom(colors) = &self.palette_mode {
@@ -468,6 +735,7 @@ mod tests {
         assert!(photo.anti_jaggies);
         assert!(!photo.sel_out);
         assert_eq!(photo.palette_merge_tau, 0.035);
+        assert_eq!(photo.texture_suppress, 0.65);
         assert_eq!(photo.target_width, None);
         assert_eq!(photo.target_height, None);
         assert!(!photo.debug);
@@ -481,6 +749,7 @@ mod tests {
         assert!(!illo.alpha_strict && illo.repair_outline_gaps);
         assert!(illo.anti_jaggies && illo.sel_out);
         assert_eq!(illo.palette_merge_tau, 0.035);
+        assert_eq!(illo.texture_suppress, 0.10);
 
         let retro = PipelineConfig::from_profile(Profile::RetroConsole);
         assert_eq!(retro.palette_size, 16);
@@ -501,6 +770,7 @@ mod tests {
         assert!(!retro.alpha_strict && !retro.sel_out);
         assert!(retro.anti_jaggies);
         assert_eq!(retro.palette_merge_tau, 0.02);
+        assert_eq!(retro.texture_suppress, 0.50);
 
         let sprite = PipelineConfig::from_profile(Profile::SpriteSheet);
         assert_eq!(sprite.palette_size, 16);
@@ -512,6 +782,7 @@ mod tests {
         assert!(sprite.alpha_strict, "sprite-sheet must be alpha-strict");
         assert!(sprite.anti_jaggies && sprite.sel_out);
         assert_eq!(sprite.palette_merge_tau, 0.035);
+        assert_eq!(sprite.texture_suppress, 0.0);
 
         for p in [
             Profile::PhotoAbstract,
@@ -559,6 +830,10 @@ mod tests {
         reject(&|c| c.w_contour = f32::INFINITY);
         reject(&|c| c.dither_strength = 1.1);
         reject(&|c| c.dither_strength = f32::NAN);
+        reject(&|c| c.texture_suppress = -0.1);
+        reject(&|c| c.texture_suppress = 1.1);
+        reject(&|c| c.texture_suppress = f32::NAN);
+        reject(&|c| c.texture_suppress = f32::INFINITY);
         reject(&|c| c.palette_mode = PaletteMode::Custom(vec![Srgb8::BLACK; 257]));
 
         // Boundary values that must be accepted.
@@ -582,6 +857,28 @@ mod tests {
         ok2.max_working_long_edge = 16384;
         ok2.palette_mode = PaletteMode::Custom(vec![Srgb8::BLACK; 256]);
         assert!(ok2.validate().is_ok());
+        // Milestone 5 texture_suppress boundaries.
+        let mut ok3 = base.clone();
+        ok3.texture_suppress = 0.0;
+        assert!(ok3.validate().is_ok());
+        ok3.texture_suppress = 1.0;
+        assert!(ok3.validate().is_ok());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trips_texture_suppress_and_defaults_missing_to_zero() {
+        let cfg = PipelineConfig::from_profile(Profile::PhotoAbstract);
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        assert!(json.contains("\"texture_suppress\":0.65"), "{json}");
+        let back: PipelineConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(back, cfg);
+        // Pre-M5 JSON without the field defaults to 0.0 (pre-M5 semantics).
+        let legacy = json.replace("\"texture_suppress\":0.65,", "");
+        assert!(!legacy.contains("texture_suppress"), "{legacy}");
+        let back2: PipelineConfig = serde_json::from_str(&legacy).expect("legacy config");
+        assert_eq!(back2.texture_suppress, 0.0);
+        assert_eq!(back2.palette_size, cfg.palette_size);
     }
 
     #[test]

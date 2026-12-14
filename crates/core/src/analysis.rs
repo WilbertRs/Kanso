@@ -3,11 +3,24 @@
 //! Pure-math path: an XDoG (extended difference of Gaussians) edge detector
 //! and a polarity map on the flattened Oklab `L` channel, plus a saliency
 //! `importance_map` in `[0.2, 1.0]`. The optional AI-assist path blends
-//! externally supplied maps (ONNX TEED/PiDiNet edges, tiny saliency) per
-//! ARCHITECTURE.md: `edge = max(neural, 0.35·xdog)` and importance remapped
-//! to `[0.15, 0.35]` background / `[0.75, 1.0]` foreground. External maps
-//! are supplied at *input* resolution and nearest-resampled to working
-//! resolution here (Stage 0 may have downscaled in between).
+//! externally supplied maps (ONNX TEED/PiDiNet edges, tiny saliency, or
+//! SegFormer semantic maps) per ARCHITECTURE.md: importance remapped
+//! smoothly through background `[0.12, 0.28]` / mid `[0.45, 0.70]` /
+//! foreground `[0.75, 1.0]` bands, and edges blended with a
+//! **spatially-varying floor** (Milestone 5, Option 3): when a semantic
+//! `flatten_map` is present, `edge = max(ext_edge, gated_xdog·(1−0.85·flatten))`
+//! so hero interiors keep XDoG detail while foliage interiors are crushed;
+//! without flatten (TEED-style), the legacy uniform floor
+//! `edge = max(ext_edge, 0.35·xdog)` applies. External maps may be any
+//! resolution ≥1×1 — `crate::convert` bilinearly resamples them to working
+//! resolution before any stage consumes them.
+//!
+//! Milestone 5 also adds pure-math **texture clumping** here: a local
+//! edge-density clutter gate attenuates XDoG (and its raw `dog_response`)
+//! inside saturated high-frequency patches — a clean silhouette has
+//! moderate density along a ridge, chaotic foliage/gravel saturates the
+//! whole neighbourhood — while leaving isolated structural contours
+//! untouched.
 //!
 //! All blurs use normalised convolution by alpha (`blur(f·w)/blur(w)`), so
 //! transparent pixels contribute no colour and produce no phantom edges
@@ -23,6 +36,7 @@
 //! saturates on the same perceptual scale.
 
 use crate::color::Oklab;
+use crate::resize::smoothstep01;
 use crate::types::Grid;
 
 /// XDoG scale ratio between the wide and narrow Gaussian (`kσ = 1.6σ`),
@@ -42,7 +56,56 @@ const XDOG_TAU: f32 = 0.035;
 const POLARITY_SCALE: f32 = 0.04;
 /// External-edge floor blend weight: `max(neural, 0.35·xdog)` per spec, so
 /// crisp micro-lines the neural net misses still register at ≥35%.
+/// Used only on the flatten-`None` (TEED-style) branch of
+/// [`blend_external`]; semantic mode uses the spatially-varying floor.
 const EXTERNAL_EDGE_FLOOR: f32 = 0.35;
+/// Semantic-mode edge floor residue: with a `flatten_map` present,
+/// `edge = max(ext_edge, gated_xdog·(1 − 0.85·flatten))`. The `0.85` gain
+/// leaves hero interiors (flatten 0.08 → ×0.93 XDoG, so eyes/seams XDoG
+/// sees but SegFormer intra-class silence misses stay crisp) while foliage
+/// interiors (flatten 0.85 → ×0.28) are crushed; `ext_edge = 1.0` on class
+/// boundaries always wins, keeping silhouettes razor sharp.
+const FLATTEN_EDGE_SUPPRESS: f32 = 0.85;
+
+// --- Milestone 5 clutter gate ---------------------------------------------
+// A clean structural outline has moderate local edge density along a thin
+// ridge; chaotic foliage/gravel saturates density across a whole patch.
+// Attenuating XDoG where local density exceeds a threshold (scaled by
+// texture suppression) turns confetti interiors into clean shading
+// clusters while leaving real contours alone.
+/// Density-kernel radius floor in working pixels: even at stride 1 a
+/// neighbourhood smaller than ~13×13 cannot distinguish "ridge" from
+/// "patch" (a straight edge's blurred density peaks at the ridge pixel
+/// itself — measured 0.52 at radius 12 vs 0.88 mean for dense speckle —
+/// and rises toward 1.0 as the window shrinks onto the ridge), so the
+/// window never shrinks below radius 6.
+const CLUTTER_MIN_RADIUS: f32 = 6.0;
+/// Density-kernel radius per stride unit (≈1.5 output cells at any
+/// downscale: the question "is this neighbourhood mostly edges?" is asked
+/// at cell scale, not source-pixel scale).
+const CLUTTER_RADIUS_PER_STRIDE: f32 = 1.5;
+/// Gaussian truncation divisor shared with [`gaussian_kernel`] (radius =
+/// ceil(2.5σ)): the density blur's σ = radius/2.5 keeps kernel width and
+/// the conceptual radius in agreement.
+const CLUTTER_SIGMA_DIVISOR: f32 = 2.5;
+/// Clutter threshold at zero suppression: an isolated contour's blurred
+/// density peaks ≈0.5 at the ridge pixel (measured, radius 12), and dense
+/// speckle saturates at 0.85+ across the patch. 0.85 leaves even dense-ish
+/// structure alone when the user asked for crispness.
+const CLUTTER_THRESHOLD_HI: f32 = 0.85;
+/// Clutter threshold at full suppression: sits just above the measured
+/// ridge peak (0.52) and well below speckle saturation (0.88 mean), so
+/// saturated interiors attenuate while a single structural ridge — even
+/// probed exactly on the ridge pixel — stays ≥75% strength.
+const CLUTTER_THRESHOLD_LO: f32 = 0.62;
+/// Smoothstep half-width around the clutter threshold (`0.10` of density):
+/// a hard cliff would ring in the edge map as halo contours; the soft ramp
+/// keeps attenuation gradual.
+const CLUTTER_EDGE_WIDTH: f32 = 0.10;
+/// Maximum clutter attenuation at full suppression in maximal clutter:
+/// XDoG keeps 25% strength — never fully erased, so Stage 3 polarity
+/// retains a sign even inside clumped foliage.
+const CLUTTER_MAX_ATTEN: f32 = 0.75;
 
 /// Stage 2 outputs at working resolution.
 pub struct AnalysisMaps {
@@ -185,7 +248,31 @@ pub fn xdog_sigma(stride: f32) -> f32 {
 ///
 /// `stride` is `max(work_w/target_w, work_h/target_h)` (≥ 1 when the target
 /// is smaller; clamped to ≥ 1 internally for upscaling callers).
+/// Legacy entry point: no texture clumping (equivalent to
+/// [`analyze_textured`] with `texture_suppress = 0`, no flatten map).
 pub fn analyze(lab: &Grid<Oklab>, alpha: &Grid<f32>, stride: f32) -> AnalysisMaps {
+    analyze_textured(lab, alpha, stride, 0.0, None)
+}
+
+/// [`analyze`] plus the Milestone 5 texture-clumping clutter gate.
+///
+/// `texture_suppress` is the config scalar (0 = crisp: gate skipped,
+/// legacy bit-identical output); `flatten` is the optional semantic
+/// flatten map at working resolution. The gate blurs the raw XDoG edge map
+/// into a local density field and attenuates both `edge_map` and
+/// `dog_response` where density saturates — `dog_response` included because
+/// Stage 3 weights polarity votes by it (`sampling.rs`), so attenuating
+/// edge alone would let clutter still dominate cell polarity. The gate runs
+/// *before* importance so its edge-density term consumes the attenuated
+/// edge. The flatten-weighted edge factor itself is applied once, in
+/// [`blend_external`] (Option 3), to avoid double-counting.
+pub fn analyze_textured(
+    lab: &Grid<Oklab>,
+    alpha: &Grid<f32>,
+    stride: f32,
+    texture_suppress: f32,
+    flatten: Option<&Grid<f32>>,
+) -> AnalysisMaps {
     let stride = stride.max(1.0);
     let (w, h) = (lab.width, lab.height);
     let l_grid = Grid {
@@ -209,12 +296,59 @@ pub fn analyze(lab: &Grid<Oklab>, alpha: &Grid<f32>, stride: f32) -> AnalysisMap
             .clamp(-1.0, 1.0);
         dog_response.data[i] = (1.0 + XDOG_P) * d.abs();
     }
+    // Milestone 5 clutter gate: skip entirely on the crisp fast path so
+    // legacy outputs stay bit-identical when nothing asks for clumping.
+    if texture_suppress > 0.0 || flatten.is_some() {
+        apply_clutter_gate(
+            &mut edge,
+            &mut dog_response,
+            alpha,
+            stride,
+            texture_suppress,
+            flatten,
+            &mut scratch,
+        );
+    }
     let importance = importance_map(lab, alpha, &edge, stride, &mut scratch);
     AnalysisMaps {
         edge_map: edge,
         polarity_map: polarity,
         importance_map: importance,
         dog_response,
+    }
+}
+
+/// Attenuate `edge` and `dog_response` inside saturated edge-density
+/// patches (foliage/gravel interiors), scaled by
+/// `s = max(texture_suppress, flatten)`. See the constants block near
+/// [`CLUTTER_THRESHOLD_HI`] for the density/threshold rationale. Cost is one
+/// extra separable blur at cell scale (~50 mults/px at 512²); the bench
+/// runtime row is the regression gate for this pass.
+fn apply_clutter_gate(
+    edge: &mut Grid<f32>,
+    dog_response: &mut Grid<f32>,
+    alpha: &Grid<f32>,
+    stride: f32,
+    texture_suppress: f32,
+    flatten: Option<&Grid<f32>>,
+    scratch: &mut BlurScratch,
+) {
+    let radius = (CLUTTER_RADIUS_PER_STRIDE * stride).max(CLUTTER_MIN_RADIUS);
+    let sigma_density = radius / CLUTTER_SIGMA_DIVISOR;
+    let density = blur_weighted(edge, alpha, sigma_density, scratch);
+    for i in 0..edge.data.len() {
+        let f = flatten.map_or(0.0, |g| g.data[i]);
+        let s = texture_suppress.max(f);
+        if s <= 0.0 {
+            continue;
+        }
+        let theta = CLUTTER_THRESHOLD_HI + (CLUTTER_THRESHOLD_LO - CLUTTER_THRESHOLD_HI) * s;
+        let g = smoothstep01(
+            (density.data[i] - (theta - CLUTTER_EDGE_WIDTH)) / (2.0 * CLUTTER_EDGE_WIDTH),
+        );
+        let att = 1.0 - CLUTTER_MAX_ATTEN * s * g;
+        edge.data[i] *= att;
+        dog_response.data[i] *= att;
     }
 }
 
@@ -269,9 +403,10 @@ fn importance_map(
             chroma_c.data[idx] = dch;
         }
     }
-    // Edge density: the XDoG edge map is already smooth (it derives from
-    // Gaussian-blurred L), so use it directly as the density signal —
-    // an extra blur here cost ~15ms at 512² for negligible saliency gain.
+    // Edge density: the (Milestone 5 clutter-gated) XDoG edge map is
+    // already smooth (it derives from Gaussian-blurred L), so use it
+    // directly as the density signal — an extra blur here cost ~15ms at
+    // 512² for negligible saliency gain.
     let edge_density = edge;
     // Saturating gains: 0.32 Oklab (~16 JND) of contrast saturates L,
     // 0.16 of chroma swing saturates chroma — both far into "clearly a
@@ -339,29 +474,69 @@ pub fn resample_nearest(src: &Grid<f32>, out_w: u32, out_h: u32) -> Grid<f32> {
     out
 }
 
-/// Blend externally supplied (AI-assist) maps into the pure-math maps, per
-/// ARCHITECTURE.md: edges `max(neural, 0.35·xdog)`; importance remapped
-/// from `[0,1]` to background `[0.15, 0.35]` / foreground `[0.75, 1.0]`
-/// (split at 0.5, clamped). Absent maps leave the pure-math result intact.
-/// Polarity is never supplied externally in M2 (no ONNX yet).
+/// Smooth importance remap for external maps (Milestone 5):
+/// piecewise-linear through anchors
+/// `(0, 0.12) (0.30, 0.28) (0.45, 0.45) (0.65, 0.70) (0.80, 0.75) (1, 1)`.
+/// Band interiors land in the specified ranges — background/smooth
+/// `[0.12, 0.28]`, architecture/foliage mid `[0.45, 0.70]`, hero/foreground
+/// `[0.75, 1.0]` — with no cliff: the pre-M5 binary split at 0.5 jumped
+/// 0.35→0.75 and produced visible palette-weight seams. Old binary
+/// saliency maps degrade gracefully (0→0.12, 1→1.0, 0.5→≈0.51 neutral).
+fn remap_importance_smooth(v: f32) -> f32 {
+    const ANCHORS: [(f32, f32); 6] = [
+        (0.00, 0.12),
+        (0.30, 0.28),
+        (0.45, 0.45),
+        (0.65, 0.70),
+        (0.80, 0.75),
+        (1.00, 1.00),
+    ];
+    let v = v.clamp(0.0, 1.0);
+    for w in ANCHORS.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if v <= x1 {
+            let t = (v - x0) / (x1 - x0);
+            return y0 + t * (y1 - y0);
+        }
+    }
+    1.0
+}
+
+/// Blend externally supplied (AI-assist) maps into the pure-math maps.
+///
+/// Edge blending branches on whether a semantic `flatten_map` is present
+/// (user-approved Option 3, see the module header):
+/// * flatten `Some` (SegFormer mode): `edge = max(ext_edge, gated_xdog ·
+///   (1 − 0.85·flatten))` — hero interiors keep ~93% XDoG detail, foliage
+///   interiors are crushed, class boundaries win at full `ext_edge`.
+/// * flatten `None` (TEED-style): legacy `edge = max(ext_edge, 0.35·xdog)`.
+///
+/// `flatten`/`ext_edge`/`ext_importance` must be at working resolution;
+/// absent `ext_edge` counts as 0 in the semantic branch so flatten-only
+/// injection still attenuates. Importance (when supplied) is fully
+/// replaced via [`remap_importance_smooth`]. Polarity is never supplied
+/// externally.
 pub fn blend_external(
     maps: &mut AnalysisMaps,
     neural_edge: Option<&Grid<f32>>,
     neural_importance: Option<&Grid<f32>>,
+    flatten: Option<&Grid<f32>>,
 ) {
-    if let Some(ne) = neural_edge {
-        for (e, n) in maps.edge_map.data.iter_mut().zip(ne.data.iter()) {
-            *e = n.max(EXTERNAL_EDGE_FLOOR * *e).clamp(0.0, 1.0);
+    if flatten.is_some() || neural_edge.is_some() {
+        for i in 0..maps.edge_map.data.len() {
+            let ne = neural_edge.map_or(0.0, |g| g.data[i]);
+            let gated = if let Some(f) = flatten {
+                maps.edge_map.data[i] * (1.0 - FLATTEN_EDGE_SUPPRESS * f.data[i])
+            } else {
+                EXTERNAL_EDGE_FLOOR * maps.edge_map.data[i]
+            };
+            maps.edge_map.data[i] = ne.max(gated).clamp(0.0, 1.0);
         }
     }
     if let Some(ni) = neural_importance {
         for (imp, v) in maps.importance_map.data.iter_mut().zip(ni.data.iter()) {
-            let v = v.clamp(0.0, 1.0);
-            *imp = if v < 0.5 {
-                0.15 + 0.4 * v
-            } else {
-                (0.75 + 0.5 * (v - 0.5)).min(1.0)
-            };
+            *imp = remap_importance_smooth(*v);
         }
     }
 }
@@ -444,21 +619,141 @@ mod tests {
     fn external_blend_matches_spec_arithmetic() {
         let g = Grid::new(16, 16, Srgb8::rgb(200, 40, 40)).expect("grid");
         let mut m = analyze_srgb(&g, 8.0);
-        // Neural edge 0.8 everywhere: max(0.8, 0.35·xdog≈0) = 0.8.
+        // Neural edge 0.8 everywhere, flatten None (legacy branch):
+        // max(0.8, 0.35·xdog≈0) = 0.8.
         let ne = Grid::new(16, 16, 0.8f32).expect("grid");
-        // Neural importance 0.25 -> bg remap 0.15+0.4·0.25 = 0.25;
-        // 0.9 -> fg remap 0.75+0.5·0.4 = 0.95.
+        // Smooth importance remap: 0.25 -> 0.12+(0.25/0.3)·0.16 ≈ 0.2533;
+        // 0.9 -> 0.75+(0.1/0.2)·0.25 = 0.875.
         let mut ni_data = vec![0.25f32; 256];
         ni_data[0] = 0.9;
         let ni = Grid::from_vec(16, 16, ni_data).expect("grid");
-        blend_external(&mut m, Some(&ne), Some(&ni));
+        blend_external(&mut m, Some(&ne), Some(&ni), None);
         assert!(m.edge_map.data.iter().all(|v| (*v - 0.8).abs() < 1e-6));
-        assert!((m.importance_map.data[0] - 0.95).abs() < 1e-6);
-        assert!((m.importance_map.data[1] - 0.25).abs() < 1e-6);
+        assert!((m.importance_map.data[0] - 0.875).abs() < 1e-6);
+        assert!((m.importance_map.data[1] - 0.253_333_33).abs() < 1e-6);
         // Absent maps: pure-math maps untouched (flat red -> edge ~0).
         let mut m2 = analyze_srgb(&g, 8.0);
-        blend_external(&mut m2, None, None);
+        blend_external(&mut m2, None, None, None);
         assert!(m2.edge_map.data.iter().all(|v| *v < 0.01));
+        // Anchor exactness + monotonicity of the smooth remap.
+        for (x, y) in [
+            (0.0f32, 0.12f32),
+            (0.30, 0.28),
+            (0.45, 0.45),
+            (0.65, 0.70),
+            (0.80, 0.75),
+            (1.00, 1.00),
+        ] {
+            assert!((remap_importance_smooth(x) - y).abs() < 1e-7, "anchor {x}");
+        }
+        let mut prev = remap_importance_smooth(0.0);
+        for k in 1..=100u32 {
+            let v = remap_importance_smooth(k as f32 / 100.0);
+            assert!(v >= prev - 1e-7, "remap not monotonic at {k}");
+            prev = v;
+        }
+        // No cliff at 0.5 anymore: neighbouring samples stay close.
+        let lo = remap_importance_smooth(0.49);
+        let hi = remap_importance_smooth(0.51);
+        assert!((hi - lo).abs() < 0.04, "remap cliff at 0.5: {lo} -> {hi}");
+    }
+
+    #[test]
+    fn flatten_branch_preserves_hero_and_crushes_foliage_edges() {
+        // Step-edge image so xdog is strong at the boundary column.
+        let mut g = Grid::new(32, 32, Srgb8::WHITE).expect("grid");
+        for y in 0..32 {
+            for x in 0..16 {
+                let i = g.idx(x, y);
+                g.data[i] = Srgb8::BLACK;
+            }
+        }
+        let (lab, al) = to_oklab_and_alpha(&g);
+        let base = analyze_textured(&lab, &al, 8.0, 0.0, None);
+        let e_boundary = base.edge_map.get(16, 16).copied().unwrap_or(0.0);
+        assert!(e_boundary > 0.5, "boundary xdog {e_boundary}");
+        // Hero flatten (0.08): ~93% of XDoG survives the semantic floor.
+        let hero = Grid::new(32, 32, 0.08f32).expect("grid");
+        let mut mh = analyze_textured(&lab, &al, 8.0, 0.0, Some(&hero));
+        blend_external(&mut mh, None, None, Some(&hero));
+        let eh = mh.edge_map.get(16, 16).copied().unwrap_or(0.0);
+        assert!(
+            (eh - e_boundary * (1.0 - 0.85 * 0.08)).abs() < 1e-5,
+            "hero edge {eh} vs expected {}",
+            e_boundary * 0.932
+        );
+        // Foliage flatten (0.85): crushed to <=28% of XDoG (× clutter
+        // gate, which is >= 0.25 retention, so <= 0.28·e_boundary).
+        let fol = Grid::new(32, 32, 0.85f32).expect("grid");
+        let mut mf = analyze_textured(&lab, &al, 8.0, 0.0, Some(&fol));
+        blend_external(&mut mf, None, None, Some(&fol));
+        let ef = mf.edge_map.get(16, 16).copied().unwrap_or(0.0);
+        assert!(
+            ef <= e_boundary * 0.28 + 1e-6,
+            "foliage edge {ef} should be <= {}",
+            e_boundary * 0.28
+        );
+        // Semantic boundary still wins at full strength.
+        let ne = Grid::new(32, 32, 1.0f32).expect("grid");
+        let mut mb = analyze_textured(&lab, &al, 8.0, 0.0, Some(&fol));
+        blend_external(&mut mb, Some(&ne), None, Some(&fol));
+        assert_eq!(mb.edge_map.get(16, 16).copied().unwrap_or(0.0), 1.0);
+    }
+
+    #[test]
+    fn clutter_gate_attenuates_speckle_but_not_isolated_edge() {
+        // Dense 2px-block speckle patch (alternating tones with strong L
+        // contrast — XDoG reads L only, and 1px checkerboard is below its
+        // σ≈1 blur scale; in the real pipeline Kuwahara preserves the
+        // speckle for Stage 2. 2px blocks are the smallest scale XDoG
+        // responds to, and still read as "foliage" at working res):
+        // saturated local edge density → gate must cut mean edge AND
+        // dog_response hard.
+        let mut speck = Grid::new(48, 48, Srgb8::rgb(25, 55, 18)).expect("grid");
+        for y in 0..48 {
+            for x in 0..48 {
+                if ((x / 2) + (y / 2)) % 2 == 0 {
+                    let i = speck.idx(x, y);
+                    speck.data[i] = Srgb8::rgb(175, 235, 135);
+                }
+            }
+        }
+        let (lab, al) = to_oklab_and_alpha(&speck);
+        let crisp = analyze_textured(&lab, &al, 8.0, 0.0, None);
+        let clumped = analyze_textured(&lab, &al, 8.0, 0.65, None);
+        let mean = |g: &Grid<f32>| g.data.iter().sum::<f32>() / g.data.len().max(1) as f32;
+        let e0 = mean(&crisp.edge_map);
+        let e1 = mean(&clumped.edge_map);
+        let d0 = mean(&crisp.dog_response);
+        let d1 = mean(&clumped.dog_response);
+        assert!(e0 > 0.1, "speckle should register edges, mean {e0}");
+        assert!(
+            e1 < 0.65 * e0,
+            "clutter gate should attenuate speckle edge: {e0} -> {e1}"
+        );
+        assert!(
+            d1 < 0.65 * d0,
+            "clutter gate should attenuate dog_response: {d0} -> {d1}"
+        );
+        // Isolated step edge at full suppression: sparse density leaves
+        // the boundary strong (gate open on ridges).
+        let mut step = Grid::new(32, 32, Srgb8::WHITE).expect("grid");
+        for y in 0..32 {
+            for x in 0..16 {
+                let i = step.idx(x, y);
+                step.data[i] = Srgb8::BLACK;
+            }
+        }
+        let (slab, sal) = to_oklab_and_alpha(&step);
+        let gated = analyze_textured(&slab, &sal, 8.0, 1.0, None);
+        let b = gated.edge_map.get(16, 16).copied().unwrap_or(0.0);
+        assert!(b > 0.5, "isolated boundary should stay strong, got {b}");
+        // Crisp fast path is bit-identical to legacy analyze().
+        let legacy = analyze(&lab, &al, 8.0);
+        let fast = analyze_textured(&lab, &al, 8.0, 0.0, None);
+        assert_eq!(legacy.edge_map.data, fast.edge_map.data);
+        assert_eq!(legacy.dog_response.data, fast.dog_response.data);
+        assert_eq!(legacy.importance_map.data, fast.importance_map.data);
     }
 
     #[test]

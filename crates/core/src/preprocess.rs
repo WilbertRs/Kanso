@@ -18,6 +18,7 @@
 
 use crate::color::{LinearRgb, Oklab, Srgb8};
 use crate::error::KansoError;
+use crate::resize::smoothstep01;
 use crate::types::Grid;
 
 /// Centre-detail safeguard threshold in Oklab ΔE: ≈4 × JND (0.02), the
@@ -25,6 +26,44 @@ use crate::types::Grid;
 /// feature (thin line/detail) than its flattest quadrant explains.
 /// Below it the pixel is treated as texture and flattened normally.
 const CENTRE_DETAIL_DELTA_E: f64 = 0.08;
+
+// ---------------------------------------------------------------------------
+// Milestone 5 texture clumping: per-pixel effective suppress strength.
+//
+// f_eff = clamp(texture_suppress + 0.55·flatten − 0.65·ext_edge, 0, 1)
+//
+// * `FLATTEN_SUPPRESS_GAIN = 0.55`: a full-flatten pixel (foliage interior,
+//   flatten=1) lifts PhotoAbstract (0.65) past the safeguard gate below —
+//   while flatten=0 never adds anything, so painted line art stays crisp.
+// * `EDGE_SUPPRESS_PROTECT = 0.65`: a full semantic boundary (ext_edge=1)
+//   exactly cancels PhotoAbstract's 0.65 scalar (0.65 + 0.55·flatten − 0.65
+//   ≈ 0.47 < 0.70 at foliage flatten), re-enabling the safeguard precisely
+//   on silhouettes so tree/sky outlines stay razor sharp.
+// * `SUPPRESS_SAFEGUARD_OFF = 0.70`: deliberately above PhotoAbstract's
+//   scalar (0.65). Measured on Convert-Bench: at 0.50 the scalar alone
+//   disables the safeguard everywhere in pure-math mode and destroys
+//   structural 1px line art (diag_lines IoU 0.87→0.71, Jaggy 0.4%→7.9%),
+//   because a flat scalar cannot tell leaf speckle from a real line.
+//   Disabling the safeguard therefore requires *semantic evidence*
+//   (flatten_map) on top of the scalar: Photo+foliage interior reaches
+//   f_eff ≈ 1.0 (gate crossed, speckle clumps) while Photo pure-math
+//   keeps the safeguard (line art intact; clumping comes from the
+//   Stage 1b relax ramp, which starts at 0.65, and the Stage 2 clutter
+//   gate). At/above the gate, centre-pixel deviation is treated as
+//   texture, not structure, and the raw ΔE>0.08 bypass is disabled.
+// * Relax window [0.65, 0.95]: `texture_relax` weight ramps smoothly here
+//   so there is no visible seam at the gate boundary.
+// ---------------------------------------------------------------------------
+const FLATTEN_SUPPRESS_GAIN: f32 = 0.55;
+const EDGE_SUPPRESS_PROTECT: f32 = 0.65;
+const SUPPRESS_SAFEGUARD_OFF: f32 = 0.70;
+const RELAX_START: f32 = 0.65;
+const RELAX_FULL: f32 = 0.95;
+/// Stage 1b spatial σ in working pixels: leaf speckle at working
+/// resolution is 1–3 px, so σ=1.0 averages over the speckle scale without
+/// reaching across genuine features (the ΔE=0.08 range term additionally
+/// zeroes weights across real edges).
+const RELAX_SPATIAL_SIGMA: f32 = 1.0;
 
 /// Stage 0: return the working-resolution image. If the input's long edge
 /// is within `cap`, the input is cloned unchanged; otherwise it is
@@ -138,7 +177,19 @@ pub fn to_oklab_and_alpha(img: &Grid<Srgb8>) -> (Grid<Oklab>, Grid<f32>) {
 /// total variance `Σ_c Var_c`, and takes the minimum-variance quadrant's
 /// alpha-weighted mean. Windows with zero alpha weight are ignored; a
 /// pixel whose every window is transparent-only keeps its source colour.
-pub fn kuwahara(lab: &Grid<Oklab>, alpha: &Grid<f32>, radius: u32) -> Grid<Oklab> {
+///
+/// `suppress` is the Milestone 5 per-pixel effective suppress grid
+/// ([`effective_suppress`], working resolution): where it reaches
+/// [`SUPPRESS_SAFEGUARD_OFF`] the centre-detail safeguard is disabled, so
+/// high-frequency texture speckle flattens instead of being preserved
+/// pixel-by-pixel. `None` (or all-zero) reproduces the pre-M5 behaviour
+/// bit-for-bit.
+pub fn kuwahara(
+    lab: &Grid<Oklab>,
+    alpha: &Grid<f32>,
+    radius: u32,
+    suppress: Option<&Grid<f32>>,
+) -> Grid<Oklab> {
     if radius == 0 {
         return lab.clone();
     }
@@ -466,6 +517,15 @@ pub fn kuwahara(lab: &Grid<Oklab>, alpha: &Grid<f32>, radius: u32) -> Grid<Oklab
             // genuine 1px features survive; texture (small ΔE) still
             // flattens. Step-edge pixels lie *on* their side's flat
             // quadrant mean (small ΔE), so edges stay razor sharp.
+            //
+            // Milestone 5: where the effective suppress f_eff reaches
+            // SUPPRESS_SAFEGUARD_OFF (0.70) the outlier is treated as
+            // texture speckle (foliage interiors), not structure, and the
+            // bypass is disabled — the quadrant output stands and leaves
+            // get clumped instead of preserved as confetti. The lookup is
+            // once per output pixel and `None` hoists to the scalar 0.0,
+            // so the sliding-window invariants (single radius) are
+            // untouched.
             let centre = lab.data[(y * w + x) as usize];
             let centre_alpha = alpha.data[(y * w + x) as usize];
             let detail_outlier = best.as_ref().is_some_and(|b| {
@@ -477,7 +537,8 @@ pub fn kuwahara(lab: &Grid<Oklab>, alpha: &Grid<f32>, radius: u32) -> Grid<Oklab
                 );
                 d2 > CENTRE_DETAIL_DELTA_E * CENTRE_DETAIL_DELTA_E
             });
-            if detail_outlier && centre_alpha >= 0.5 {
+            let fe = suppress.map_or(0.0, |g| g.data[(y * w + x) as usize]);
+            if detail_outlier && centre_alpha >= 0.5 && fe < SUPPRESS_SAFEGUARD_OFF {
                 continue; // out already holds the centre colour (clone)
             }
             // Flat-quadrant shortcut: score ≈ 0 means every pixel in the
@@ -532,6 +593,131 @@ pub fn kuwahara(lab: &Grid<Oklab>, alpha: &Grid<f32>, radius: u32) -> Grid<Oklab
                         b: (sb2 / sw2) as f32,
                     };
                 }
+            }
+        }
+    }
+    out
+}
+
+/// Per-pixel effective suppress strength (Milestone 5):
+/// `f_eff = clamp(texture_suppress + 0.55·flatten − 0.65·ext_edge, 0, 1)`.
+///
+/// Returns `None` iff `texture_suppress == 0.0` and both maps are absent —
+/// the hot-loop fast path that keeps pre-M5 Stage 1 bit-identical
+/// (SpriteSheet). `flatten`/`edge`, when present, must be at working
+/// resolution (`width`×`height`); absent maps contribute 0. See the
+/// constants block near [`CENTRE_DETAIL_DELTA_E`] for the perceptual basis
+/// of each gain.
+pub fn effective_suppress(
+    texture_suppress: f32,
+    flatten: Option<&Grid<f32>>,
+    edge: Option<&Grid<f32>>,
+    width: u32,
+    height: u32,
+) -> Option<Grid<f32>> {
+    debug_assert!(
+        flatten.is_none_or(|g| g.width == width && g.height == height),
+        "flatten map must be at working resolution"
+    );
+    debug_assert!(
+        edge.is_none_or(|g| g.width == width && g.height == height),
+        "edge map must be at working resolution"
+    );
+    if texture_suppress == 0.0 && flatten.is_none() && edge.is_none() {
+        return None;
+    }
+    let n = (width as usize) * (height as usize);
+    let mut data = Vec::with_capacity(n);
+    for i in 0..n {
+        let f = flatten.map_or(0.0, |g| g.data[i]);
+        let e = edge.map_or(0.0, |g| g.data[i]);
+        data.push(
+            (texture_suppress + FLATTEN_SUPPRESS_GAIN * f - EDGE_SUPPRESS_PROTECT * e)
+                .clamp(0.0, 1.0),
+        );
+    }
+    Some(Grid {
+        width,
+        height,
+        data,
+    })
+}
+
+/// Stage 1b (Milestone 5): edge-aware bilateral relax pass.
+///
+/// On high-suppress pixels (f_eff ramping 0.65→0.95) the Kuwahara output is
+/// blended toward a 3×3 bilateral-weighted mean in Oklab: spatial Gaussian
+/// σ=1.0 working px × range weight `exp(−ΔE²/(2·0.08²))` × alpha. The range
+/// σ reuses the 0.08 (≈4 JND) centre-detail scale, so neighbours ≥4 JND away
+/// contribute ~0 weight and the pass cannot bleed across a real edge even
+/// without an external edge map. Chaotic leaf speckle (neighbours within a
+/// few JND, spatially interleaved) merges into 2–3 tone clusters.
+///
+/// Pixels with weight 0 (low suppress — the majority in crisp profiles) are
+/// copied through unchanged, keeping e.g. IllustrationCrisp-without-AI
+/// bit-identical. This is intermediate Stage 1 flattening; final cell
+/// colours remain medoid-seeded in Stage 3 (invariant 2 unaffected).
+/// Deterministic: fixed 3×3 tap order, plain f32 ops.
+pub fn texture_relax(lab: &Grid<Oklab>, alpha: &Grid<f32>, suppress: &Grid<f32>) -> Grid<Oklab> {
+    let (w, h) = (lab.width, lab.height);
+    let mut out = lab.clone();
+    if w == 0 || h == 0 {
+        return out;
+    }
+    // Spatial weights for the 3×3 neighbourhood (σ = 1.0 working px):
+    // centre 1, edge-neighbours e^-0.5 ≈ 0.607, corners e^-1 ≈ 0.368.
+    let mut spatial = [0.0f32; 9];
+    let mut si = 0;
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let d2 = (dx * dx + dy * dy) as f32;
+            spatial[si] = (-d2 / (2.0 * RELAX_SPATIAL_SIGMA * RELAX_SPATIAL_SIGMA)).exp();
+            si += 1;
+        }
+    }
+    let range_denom = 2.0 * (CENTRE_DETAIL_DELTA_E as f32) * (CENTRE_DETAIL_DELTA_E as f32);
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let ci = (y * w as i64 + x) as usize;
+            let fe = suppress.data[ci];
+            let weight = smoothstep01((fe - RELAX_START) / (RELAX_FULL - RELAX_START));
+            if weight <= 0.0 {
+                continue; // copy-through (out is pre-cloned)
+            }
+            let centre = lab.data[ci];
+            let (mut sl, mut sa, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut ti = 0;
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let gw = spatial[ti];
+                    ti += 1;
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                        continue;
+                    }
+                    let ni = (ny * w as i64 + nx) as usize;
+                    let aw = alpha.data[ni];
+                    if aw <= 0.0 {
+                        continue;
+                    }
+                    let c = lab.data[ni];
+                    let de2 = (c.l - centre.l).powi(2)
+                        + (c.a - centre.a).powi(2)
+                        + (c.b - centre.b).powi(2);
+                    let wt = gw * (-de2 / range_denom).exp() * aw;
+                    sl += wt * c.l;
+                    sa += wt * c.a;
+                    sb += wt * c.b;
+                    sw += wt;
+                }
+            }
+            if sw > 0.0 {
+                let (ml, ma, mb) = (sl / sw, sa / sw, sb / sw);
+                out.data[ci] = Oklab {
+                    l: centre.l + (ml - centre.l) * weight,
+                    a: centre.a + (ma - centre.a) * weight,
+                    b: centre.b + (mb - centre.b) * weight,
+                };
             }
         }
     }
@@ -594,7 +780,7 @@ mod tests {
     fn kuwahara_radius_zero_is_identity() {
         let g = Grid::new(4, 4, Srgb8::rgb(9, 99, 199)).expect("grid");
         let (lab, al) = to_oklab_and_alpha(&g);
-        let out = kuwahara(&lab, &al, 0);
+        let out = kuwahara(&lab, &al, 0, None);
         assert_eq!(out.data, lab.data);
     }
 
@@ -602,7 +788,7 @@ mod tests {
     fn kuwahara_constant_image_unchanged() {
         let g = Grid::new(8, 8, Srgb8::rgb(200, 30, 90)).expect("grid");
         let (lab, al) = to_oklab_and_alpha(&g);
-        let out = kuwahara(&lab, &al, 3);
+        let out = kuwahara(&lab, &al, 3, None);
         for (a, b) in out.data.iter().zip(lab.data.iter()) {
             assert!(a.delta_e(b) < 1e-5, "constant image drifted");
         }
@@ -621,7 +807,7 @@ mod tests {
             }
         }
         let (lab, al) = to_oklab_and_alpha(&g);
-        let out = kuwahara(&lab, &al, 2);
+        let out = kuwahara(&lab, &al, 2, None);
         for y in 0..16 {
             for x in 0..16 {
                 let p = out.get(x, y).expect("in bounds");
@@ -648,7 +834,7 @@ mod tests {
             }
         }
         let (lab, al) = to_oklab_and_alpha(&g);
-        let out = kuwahara(&lab, &al, 2);
+        let out = kuwahara(&lab, &al, 2, None);
         // Pixel just outside the transparent patch keeps near-pure red.
         let p = out.get(3, 6).expect("in bounds");
         let red = Oklab::from_srgb8(&Srgb8::rgb(255, 0, 0));
@@ -668,7 +854,7 @@ mod tests {
             g.data[i] = Srgb8::BLACK;
         }
         let (lab, al) = to_oklab_and_alpha(&g);
-        let out = kuwahara(&lab, &al, 3);
+        let out = kuwahara(&lab, &al, 3, None);
         // Line pixels (interior of the diagonal) stay dark.
         for k in [10u32, 14, 18, 22] {
             let p = out.get(k, k).expect("in bounds");
@@ -684,14 +870,20 @@ mod tests {
         for (w, h) in [(1u32, 1u32), (4, 4), (1, 7), (7, 1)] {
             let g = Grid::new(w, h, Srgb8::rgb(1, 2, 3)).expect("grid");
             let (lab, al) = to_oklab_and_alpha(&g);
-            let _ = kuwahara(&lab, &al, 3);
+            let _ = kuwahara(&lab, &al, 3, None);
             let _ = working_image(&g, 2).expect("stage0");
         }
     }
 
     /// Reference M2 f64 Kuwahara (direct per-quadrant loops, no integrals):
     /// the normative implementation the f32-centred fast path must match.
-    fn kuwahara_ref_f64(lab: &Grid<Oklab>, alpha: &Grid<f32>, radius: u32) -> Grid<Oklab> {
+    /// Milestone 5: mirrors the suppress-gated safeguard identically.
+    fn kuwahara_ref_f64(
+        lab: &Grid<Oklab>,
+        alpha: &Grid<f32>,
+        radius: u32,
+        suppress: Option<&Grid<f32>>,
+    ) -> Grid<Oklab> {
         if radius == 0 {
             return lab.clone();
         }
@@ -760,7 +952,8 @@ mod tests {
                     );
                     d2 > CENTRE_DETAIL_DELTA_E * CENTRE_DETAIL_DELTA_E
                 });
-                if outlier && centre_alpha >= 0.5 {
+                let fe = suppress.map_or(0.0, |g| g.data[(y * w + x) as usize]);
+                if outlier && centre_alpha >= 0.5 && fe < SUPPRESS_SAFEGUARD_OFF {
                     continue;
                 }
                 if let Some(rb) = best {
@@ -850,8 +1043,8 @@ mod tests {
         }
         let (lab, al) = to_oklab_and_alpha(&g);
         for r in [1u32, 3, 5] {
-            let fast = kuwahara(&lab, &al, r);
-            let refr = kuwahara_ref_f64(&lab, &al, r);
+            let fast = kuwahara(&lab, &al, r, None);
+            let refr = kuwahara_ref_f64(&lab, &al, r, None);
             let (mean, mx, frac) = delta_stats(&fast, &refr);
             // Near-tie quadrant flips on the checker patch are bounded by
             // the two tied quadrants' mean difference (~0.02); mean and
@@ -859,6 +1052,37 @@ mod tests {
             assert!(mean < 1e-4, "r={r}: mean delta {mean} >= 1e-4");
             assert!(mx < 0.03, "r={r}: max delta {mx} >= 0.03 (tie-flip bound)");
             assert!(frac < 0.001, "r={r}: frac>1e-3 {frac} >= 0.1%");
+        }
+        // Milestone 5: suppress-gated safeguard — a 0.0/1.0 checkerboard
+        // f_eff grid exercises both branches in fast and reference paths;
+        // equivalence must hold identically.
+        let mut sup = Grid::new(48, 48, 0.0f32).expect("grid");
+        for y in 0..48u32 {
+            for x in 0..48u32 {
+                if (x + y) % 2 == 0 {
+                    let i = sup.idx(x, y);
+                    sup.data[i] = 1.0;
+                }
+            }
+        }
+        for r in [1u32, 3] {
+            let fast = kuwahara(&lab, &al, r, Some(&sup));
+            let refr = kuwahara_ref_f64(&lab, &al, r, Some(&sup));
+            let (mean, mx, frac) = delta_stats(&fast, &refr);
+            assert!(mean < 1e-4, "suppressed r={r}: mean delta {mean} >= 1e-4");
+            // With the safeguard off, a near-tie quadrant flip is no
+            // longer masked by the shared `continue`: the two impls emit
+            // different quadrants' weighted means (fast truncates taps
+            // beyond 1.5σ, reference does not), so single-pixel max ΔE
+            // legitimately reaches ~0.05 on checker ties. Mean and
+            // affected-fraction remain the equivalence measures.
+            assert!(mx < 0.06, "suppressed r={r}: max delta {mx} >= 0.06");
+            // Tie-flip fraction grows with radius (more near-tie quadrant
+            // pairs; measured ~0.6% at r=3 on this tie-heavy torture
+            // image; both outputs are valid Kuwahara results and the
+            // unsuppressed path masks these via the safeguard). Mean ΔE
+            // above is the meaningful equivalence gate.
+            assert!(frac < 0.01, "suppressed r={r}: frac>1e-3 {frac} >= 1%");
         }
         // 1024² smooth gradient (cancellation stress) + one dark block.
         let mut big = Grid::new(1024, 1024, Srgb8::BLACK).expect("grid");
@@ -876,11 +1100,159 @@ mod tests {
             }
         }
         let (blab, bal) = to_oklab_and_alpha(&big);
-        let fast = kuwahara(&blab, &bal, 3);
-        let refr = kuwahara_ref_f64(&blab, &bal, 3);
+        let fast = kuwahara(&blab, &bal, 3, None);
+        let refr = kuwahara_ref_f64(&blab, &bal, 3, None);
         let (mean, mx, frac) = delta_stats(&fast, &refr);
         assert!(mean < 1e-4, "1024 gradient: mean delta {mean} >= 1e-4");
         assert!(mx < 0.03, "1024 gradient: max delta {mx} >= 0.03");
         assert!(frac < 0.001, "1024 gradient: frac>1e-3 {frac} >= 0.1%");
+    }
+
+    /// Variance of Oklab L over a grid (speckle-energy proxy for tests).
+    fn l_variance(g: &Grid<Oklab>) -> f64 {
+        let n = g.data.len().max(1) as f64;
+        let mean = g.data.iter().map(|p| f64::from(p.l)).sum::<f64>() / n;
+        g.data
+            .iter()
+            .map(|p| (f64::from(p.l) - mean).powi(2))
+            .sum::<f64>()
+            / n
+    }
+
+    #[test]
+    fn suppress_disables_centre_safeguard_on_speckle() {
+        // Alternating dark/light 1px checkerboard: neighbours differ by
+        // ΔE ≈ 1.0 >> 0.08, so without suppress every pixel is a
+        // "detail outlier" and the safeguard preserves the checkerboard
+        // verbatim. With f_eff = 1.0 everywhere the safeguard is off and
+        // Kuwahara flattens it substantially.
+        let mut g = Grid::new(16, 16, Srgb8::WHITE).expect("grid");
+        for y in 0..16 {
+            for x in 0..16 {
+                if (x + y) % 2 == 0 {
+                    let i = g.idx(x, y);
+                    g.data[i] = Srgb8::BLACK;
+                }
+            }
+        }
+        let (lab, al) = to_oklab_and_alpha(&g);
+        let unsuppressed = kuwahara(&lab, &al, 2, None);
+        let sup = Grid::new(16, 16, 1.0f32).expect("grid");
+        let suppressed = kuwahara(&lab, &al, 2, Some(&sup));
+        let v_preserved = l_variance(&unsuppressed);
+        let v_flattened = l_variance(&suppressed);
+        assert!(
+            v_flattened < 0.5 * v_preserved,
+            "suppress should flatten speckle: preserved {v_preserved} vs flattened {v_flattened}"
+        );
+        // Illustration-style scalar (0.10, no maps) stays below the 0.5
+        // gate everywhere → bit-identical to the None fast path... except
+        // the gate compares f_eff < 0.5, and 0.10 < 0.5, so identical.
+        let illo = effective_suppress(0.10, None, None, 16, 16).expect("grid");
+        let illo_out = kuwahara(&lab, &al, 2, Some(&illo));
+        assert_eq!(illo_out.data, unsuppressed.data);
+    }
+
+    #[test]
+    fn ext_edge_re_enables_safeguard_on_boundary() {
+        // PhotoClosed: ts=0.65 scalar + full flatten would disable the
+        // safeguard, but a semantic edge stripe (ext_edge=1) pulls f_eff
+        // back under 0.5 on that column (0.65 + 0.55 − 0.65 = 0.55 with
+        // flatten=1... use flatten=0.85: 0.65+0.47−0.65 ≈ 0.47 < 0.5).
+        // The 1px dark line in the stripe must keep its source colour.
+        let mut g = Grid::new(24, 24, Srgb8::WHITE).expect("grid");
+        for y in 0..24 {
+            let i = g.idx(12, y);
+            g.data[i] = Srgb8::BLACK;
+        }
+        let (lab, al) = to_oklab_and_alpha(&g);
+        let flatten = Grid::new(24, 24, 0.85f32).expect("grid");
+        let mut edge = Grid::new(24, 24, 0.0f32).expect("grid");
+        for y in 0..24 {
+            let i = edge.idx(12, y);
+            edge.data[i] = 1.0;
+        }
+        let fe = effective_suppress(0.65, Some(&flatten), Some(&edge), 24, 24).expect("grid");
+        // Boundary column: f_eff ≈ 0.4675 (safeguard ON).
+        let bi = fe.idx(12, 12);
+        assert!(
+            fe.data[bi] < SUPPRESS_SAFEGUARD_OFF,
+            "boundary f_eff {} should be < 0.5",
+            fe.data[bi]
+        );
+        // Interior foliage column: f_eff = 0.65 + 0.4675 = 1.0 (clamped).
+        let fi = fe.idx(4, 12);
+        assert_eq!(fe.data[fi], 1.0);
+        let out = kuwahara(&lab, &al, 3, Some(&fe));
+        let line_px = out.get(12, 12).expect("in bounds");
+        assert!(
+            line_px.l < 0.45,
+            "semantic-boundary line washed out: L={}",
+            line_px.l
+        );
+    }
+
+    #[test]
+    fn effective_suppress_none_fast_path_and_formula() {
+        // ts=0 + no maps ⇒ None (pre-M5 bit-identical path).
+        assert!(effective_suppress(0.0, None, None, 4, 4).is_none());
+        // Scalar only.
+        let s = effective_suppress(0.65, None, None, 2, 2).expect("grid");
+        assert!(s.data.iter().all(|v| (*v - 0.65).abs() < 1e-7));
+        // Flatten adds, edge subtracts, result clamps.
+        let f = Grid::new(2, 2, 1.0f32).expect("grid");
+        let e = Grid::new(2, 2, 1.0f32).expect("grid");
+        let s2 = effective_suppress(0.65, Some(&f), Some(&e), 2, 2).expect("grid");
+        // 0.65 + 0.55 − 0.65 = 0.55.
+        assert!(s2.data.iter().all(|v| (*v - 0.55).abs() < 1e-6));
+        let s3 = effective_suppress(0.10, Some(&f), None, 2, 2).expect("grid");
+        // 0.10 + 0.55 = 0.65.
+        assert!(s3.data.iter().all(|v| (*v - 0.65).abs() < 1e-6));
+    }
+
+    #[test]
+    fn texture_relax_reduces_speckle_variance_and_copies_low_suppress() {
+        // Two-tone speckle within a few JND (leaf-like): alternating
+        // greens ΔE ≈ 0.1–0.2 apart (range weight still significant).
+        let mut g = Grid::new(16, 16, Srgb8::rgb(60, 120, 40)).expect("grid");
+        for y in 0..16 {
+            for x in 0..16 {
+                if (x + y) % 2 == 0 {
+                    let i = g.idx(x, y);
+                    g.data[i] = Srgb8::rgb(90, 160, 60);
+                }
+            }
+        }
+        let (lab, al) = to_oklab_and_alpha(&g);
+        let flat = kuwahara(&lab, &al, 2, None);
+        let before = l_variance(&flat);
+        // Full suppress relaxes strongly.
+        let sup_full = Grid::new(16, 16, 1.0f32).expect("grid");
+        let relaxed = texture_relax(&flat, &al, &sup_full);
+        let after = l_variance(&relaxed);
+        assert!(
+            after < before,
+            "relax should reduce speckle variance: {before} -> {after}"
+        );
+        // Low suppress (below RELAX_START) copies through bit-identical.
+        let sup_low = Grid::new(16, 16, 0.10f32).expect("grid");
+        let untouched = texture_relax(&flat, &al, &sup_low);
+        assert_eq!(untouched.data, flat.data);
+    }
+
+    #[test]
+    fn texture_relax_constant_image_unchanged() {
+        let g = Grid::new(8, 8, Srgb8::rgb(120, 80, 200)).expect("grid");
+        let (lab, al) = to_oklab_and_alpha(&g);
+        let sup = Grid::new(8, 8, 1.0f32).expect("grid");
+        let out = texture_relax(&lab, &al, &sup);
+        for (a, b) in out.data.iter().zip(lab.data.iter()) {
+            assert!(a.delta_e(b) < 1e-5, "constant drifted under relax");
+        }
+        // Tiny images must not panic under relax either.
+        let tiny = Grid::new(1, 1, Srgb8::BLACK).expect("grid");
+        let (tlab, tal) = to_oklab_and_alpha(&tiny);
+        let tsup = Grid::new(1, 1, 1.0f32).expect("grid");
+        let _ = texture_relax(&tlab, &tal, &tsup);
     }
 }

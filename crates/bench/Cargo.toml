@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 kanso-core = { path = "../core" }
 clap.workspace = true
-image.workspace = true
+# jpeg/webp are bench-local (the workspace root stays png-only): they power
+# `--extra-dir` so users can benchmark their own landscape photos (Milestone 5).
+image = { workspace = true, features = ["jpeg", "webp"] }
 serde.workspace = true
 serde_json.workspace = true

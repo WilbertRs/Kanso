@@ -107,8 +107,12 @@ pub fn cleanup(
     if config.repair_outline_gaps {
         gap_repair(&mut out, seeds, protection, config);
     }
-    orphan_prune(&mut out, protection);
-    aa_snap(&mut out, seeds, protection, config);
+    if config.orphan_prune {
+        orphan_prune(&mut out, protection);
+    }
+    if config.aa_snap {
+        aa_snap(&mut out, seeds, protection, config);
+    }
     if config.anti_jaggies {
         anti_jaggies(&mut out, seeds, protection);
     }
