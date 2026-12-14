@@ -2,6 +2,8 @@
 name = "kanso-cli"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/WilbertRs/Kanso"
 description = "Native kanso CLI: converts photos/illustrations to authentic 1x pixel art"
 
 [[bin]]

@@ -1,8 +1,9 @@
 //! Self-contained HTML Convert-Bench report: dark theme, inline CSS,
-//! row of five (original / box-blur / nearest / kanso_pre_cleanup / kanso_m3) per fixture with
+//! row of five (original / box-blur / nearest / kanso_pre_cleanup / kanso_m5) per fixture with
 //! pixelated rendering and a checkerboard behind transparent pixels,
 //! plus a debug layer row (flattened, edge map, importance map, palette
-//! swatches) for the Kanso run. Images are embedded as base64 PNG data
+//! swatches) for the Kanso run, and a fifth semantic-simulation figure on
+//! foliage_landscape (Milestone 6). Images are embedded as base64 PNG data
 //! URIs so the report needs no server.
 
 use std::io::Cursor;
@@ -29,6 +30,10 @@ pub struct BenchRow {
     pub nearest_metrics: MetricSet,
     pub kanso_metrics: MetricSet,
     pub pre_cleanup_metrics: MetricSet,
+    /// Milestone 6 semantic-simulation output (ground-truth maps);
+    /// `None` on fixtures without an oracle map builder.
+    pub semantic: Option<Grid<Srgb8>>,
+    pub semantic_metrics: Option<MetricSet>,
     /// Stage 4 palette, rendered as swatch chips in the debug row.
     pub kanso_palette: Vec<Srgb8>,
     /// Full debug artifacts (flattened / edge / importance thumbnails).
@@ -83,9 +88,18 @@ fn fmt2(v: f32) -> String {
     format!("{v:.2}")
 }
 
+/// Optional metric cell: `—` when the runner does not apply to this
+/// fixture (semantic-simulation is foliage-only).
+fn fmt_opt(v: Option<f32>) -> String {
+    match v {
+        Some(x) => fmt2(x),
+        None => "—".to_string(),
+    }
+}
+
 /// Visualise a `[0,1]` f32 map (edge/importance) as an opaque grayscale
 /// grid: 0 → black, 1 → white, clamped defensively.
-fn gray_viz(map: &Grid<f32>) -> Grid<Srgb8> {
+pub(crate) fn gray_viz(map: &Grid<f32>) -> Grid<Srgb8> {
     Grid {
         width: map.width,
         height: map.height,
@@ -101,7 +115,7 @@ fn gray_viz(map: &Grid<f32>) -> Grid<Srgb8> {
 }
 
 /// Visualise a bool mask (protection) as black/white.
-fn bool_viz(map: &Grid<bool>) -> Grid<Srgb8> {
+pub(crate) fn bool_viz(map: &Grid<bool>) -> Grid<Srgb8> {
     Grid {
         width: map.width,
         height: map.height,
@@ -172,7 +186,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
          .swatches{display:flex;flex-wrap:wrap;gap:2px;max-width:384px}\n\
          .swatch{display:inline-block;width:22px;height:22px;border:1px solid #2b333c}\n\
          </style>\n</head>\n<body>\n<h1>Kanso Convert-Bench Report</h1>\n\
-         <p class=\"meta\">Milestone 3: Naive Box-Blur vs Nearest Neighbor vs Kanso Pre-Cleanup (S1-4) vs Kanso M3 (S1-6), \
+         <p class=\"meta\">Milestone 6: Naive Box-Blur vs Nearest Neighbor vs Kanso Pre-Cleanup (S1-4) vs Kanso M5 (S1-6) vs Kanso Semantic-Sim (ground-truth oracle maps, foliage_landscape only), \
          measured against calibrated references. See ARCHITECTURE.md section 4 for metric definitions.</p>\n",
     );
 
@@ -189,15 +203,19 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
         ));
 
         html.push_str(
-            "<table>\n<tr><th>Metric</th><th>Naive Box-Blur</th><th>Nearest Neighbor</th><th>Kanso Pre-Cleanup (S1-4)</th><th>Kanso M3 (S1-6)</th></tr>\n",
+            "<table>\n<tr><th>Metric</th><th>Naive Box-Blur</th><th>Nearest Neighbor</th><th>Kanso Pre-Cleanup (S1-4)</th><th>Kanso M5 (S1-6)</th><th>Kanso Semantic-Sim (GT oracle)</th></tr>\n",
         );
-        let metric_rows: [(&str, f32, f32, f32, f32); 7] = [
+        let sem = row.semantic_metrics.as_ref();
+        // (name, box, nearest, pre-cleanup, kanso, semantic?)
+        type MetricRow = (&'static str, f32, f32, f32, f32, Option<f32>);
+        let metric_rows: [MetricRow; 7] = [
             (
                 "Silhouette IoU",
                 row.box_metrics.silhouette_iou,
                 row.nearest_metrics.silhouette_iou,
                 row.pre_cleanup_metrics.silhouette_iou,
                 row.kanso_metrics.silhouette_iou,
+                sem.map(|m| m.silhouette_iou),
             ),
             (
                 "Importance-Weighted DeltaE (Oklab)",
@@ -205,6 +223,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.weighted_delta_e,
                 row.pre_cleanup_metrics.weighted_delta_e,
                 row.kanso_metrics.weighted_delta_e,
+                sem.map(|m| m.weighted_delta_e),
             ),
             (
                 "Stray-Pixel Ratio (%)",
@@ -212,6 +231,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.stray_pixel_ratio,
                 row.pre_cleanup_metrics.stray_pixel_ratio,
                 row.kanso_metrics.stray_pixel_ratio,
+                sem.map(|m| m.stray_pixel_ratio),
             ),
             (
                 "Jaggy Density (%)",
@@ -219,6 +239,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.jaggy_density,
                 row.pre_cleanup_metrics.jaggy_density,
                 row.kanso_metrics.jaggy_density,
+                sem.map(|m| m.jaggy_density),
             ),
             (
                 "Anti-Blur Index ABSI (%)",
@@ -226,6 +247,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.anti_blur_index,
                 row.pre_cleanup_metrics.anti_blur_index,
                 row.kanso_metrics.anti_blur_index,
+                sem.map(|m| m.anti_blur_index),
             ),
             (
                 "Palette Utilization (%)",
@@ -233,6 +255,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.palette_utilization,
                 row.pre_cleanup_metrics.palette_utilization,
                 row.kanso_metrics.palette_utilization,
+                sem.map(|m| m.palette_utilization),
             ),
             (
                 "Median Runtime (ms)",
@@ -240,16 +263,18 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 row.nearest_metrics.median_runtime_ms,
                 row.pre_cleanup_metrics.median_runtime_ms,
                 row.kanso_metrics.median_runtime_ms,
+                sem.map(|m| m.median_runtime_ms),
             ),
         ];
-        for (name, bv, nv, pv, kv) in metric_rows {
+        for (name, bv, nv, pv, kv, sv) in metric_rows {
             html.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
                 escape_html(name),
                 fmt2(bv),
                 fmt2(nv),
                 fmt2(pv),
-                fmt2(kv)
+                fmt2(kv),
+                fmt_opt(sv)
             ));
         }
         html.push_str("</table>\n");
@@ -277,10 +302,17 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
             png_data_uri(&row.pre_cleanup)
         ));
         html.push_str(&format!(
-            "<figure><img class=\"pixelated checkerboard\" width=\"384\" src=\"{}\" alt=\"Kanso M3\">\
-             <figcaption><strong>Kanso M3</strong></figcaption></figure>\n",
+            "<figure><img class=\"pixelated checkerboard\" width=\"384\" src=\"{}\" alt=\"Kanso M5\">\
+             <figcaption><strong>Kanso M5</strong></figcaption></figure>\n",
             png_data_uri(&row.kanso)
         ));
+        if let Some(sem_out) = &row.semantic {
+            html.push_str(&format!(
+                "<figure><img class=\"pixelated checkerboard\" width=\"384\" src=\"{}\" alt=\"Kanso Semantic-Sim\">\
+                 <figcaption><strong>Kanso Semantic-Sim (ground-truth maps)</strong></figcaption></figure>\n",
+                png_data_uri(sem_out)
+            ));
+        }
         html.push_str("</div>\n");
 
         // Debug layer row: flattened / edge / importance / protection /
@@ -293,7 +325,7 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
             let preclean_thumb = sample_nearest(&dbg.pre_cleanup_rgba, 256, 256);
             let final_thumb = sample_nearest(&row.kanso, 256, 256);
             html.push_str(
-                "<p class=\"meta\">Debug layers (Kanso M3):</p>\n<div class=\"triptych\">\n",
+                "<p class=\"meta\">Debug layers (Kanso M5):</p>\n<div class=\"triptych\">\n",
             );
             html.push_str(&format!(
                 "<figure><img class=\"pixelated checkerboard\" width=\"256\" src=\"{}\" alt=\"Flattened\">\
@@ -321,8 +353,8 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
                 png_data_uri(&preclean_thumb)
             ));
             html.push_str(&format!(
-                "<figure><img class=\"pixelated checkerboard\" width=\"256\" src=\"{}\" alt=\"Final M3\">\
-                 <figcaption>Final M3 (S1-6)</figcaption></figure>\n",
+                "<figure><img class=\"pixelated checkerboard\" width=\"256\" src=\"{}\" alt=\"Final M5\">\
+                 <figcaption>Final M5 (S1-6)</figcaption></figure>\n",
                 png_data_uri(&final_thumb)
             ));
             html.push_str(&format!(

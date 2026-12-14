@@ -9,7 +9,8 @@
 /// Milestone 5 semantic AI: when enabled, the worker lazily downloads the
 /// quantized SegFormer model (IndexedDB-cached after first success),
 /// runs it ONCE per source image, and caches the synthesized
-/// edge/importance/flatten maps (128×128) keyed by `imageId`. Every later
+/// edge/importance/flatten maps (model-output sized, letterbox-cropped —
+/// e.g. 128×72 for 16:9) keyed by `imageId`. Every later
 /// convert for that image reuses them (AI Strength scaling applied at
 /// call time) — zero re-inference on slider drags. Converts never block
 /// on inference: if maps are not ready yet, the convert runs mapless and
@@ -151,7 +152,7 @@ async function runAiForImage(image: AiImage): Promise<void> {
   }
 }
 
-/** Scale cached 128×128 maps by AI Strength into fresh Float32Arrays. */
+/** Scale cached semantic maps by AI Strength into fresh Float32Arrays. */
 function scaledMaps(
   maps: SemanticMaps,
   strength: number,

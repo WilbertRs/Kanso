@@ -44,7 +44,7 @@ export interface PalettePreset {
   colors: string[];
 }
 
-/** Optional external map (Milestone 5 semantic-AI output at 128×128). */
+/** Optional external map (Milestone 5/6 semantic-AI output, model-grid sized). */
 export interface ExternalMap {
   data: Float32Array;
   w: number;
@@ -107,8 +107,8 @@ export interface AiStatus {
   received?: number;
   /** Total model bytes, when the server reports content-length. */
   total?: number | null;
-  /** Active execution provider once a session exists. */
-  provider?: 'WebGPU' | 'WASM SIMD';
+  /** Active execution provider once a session exists (WASM-only by design). */
+  provider?: 'WASM SIMD';
   message?: string;
 }
 
@@ -170,7 +170,7 @@ export type WorkerResponse =
   | {
       type: 'ai-maps';
       imageId: string;
-      /** 128×128 (model output) bucket-colour overlay, RGBA bytes. */
+      /** Bucket-colour overlay at cropped model-output size (e.g. 128×72), RGBA bytes. */
       overlay: ArrayBuffer;
       overlayW: number;
       overlayH: number;

@@ -1,3 +1,6 @@
 node_modules/
 dist/
 src/wasm-pkg/
+# ORT runtime binaries are resolved from the installed package via `?url`
+# imports (src/worker/onnx.ts) — never vendor copies under public/ (Milestone 6).
+/public/ort/

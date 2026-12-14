@@ -8,20 +8,27 @@
 // is not attempted — its init shares ORT's one-shot `initWasm()` state, so
 // a WebGPU failure would poison the WASM fallback in the same worker.
 //
-// ORT is loaded via dynamic `import('onnxruntime-web/wasm')` — the extern-
-// wasm entry (`ort.wasm.min.mjs`) that honours `env.wasm.wasmPaths`. The
-// default `onnxruntime-web` entry resolves to the WebGL/WebGPU bundle,
-// which looks for its .wasm next to the Vite-prebundled chunk and gets the
-// SPA-fallback HTML instead ("expected magic word …, found <!do").
+// ORT is loaded via dynamic `import('onnxruntime-web/wasm')`. Without the
+// `onnxruntime-web-use-extern-wasm` resolve condition this resolves to the
+// bundle entry (`ort.wasm.bundle.min.mjs`, ~73 KB lazy chunk); the extern
+// entry would save ~23 KB but needs optimizeDeps exclusion — deferred
+// (Milestone 6 note). Explicit `wasmPaths` below selects the threaded
+// runtime files regardless of entry, so behaviour is identical. The default
+// `onnxruntime-web` entry resolves to the WebGL/WebGPU bundle, which looks
+// for its .wasm next to the Vite-prebundled chunk and gets the SPA-fallback
+// HTML instead ("expected magic word …, found <!do").
 // Pure-math users never download the runtime chunk. Runtime binaries are
 // resolved from the installed package (see ORT_PKG_DIST below) so Vite
 // serves them through its module/import pipeline in dev, and copies them
 // as build assets in production — including subpath (GitHub Pages) deploys.
+// The jsep (WebGPU/JSPI) runtime files are intentionally unused: session
+// creation is WASM-EP-only (see createSession).
 
 import { MODEL_URL } from './segformerModel';
 import { downloadModel, getCachedModel, putCachedModel } from './modelCache';
 
-export type ProviderName = 'WebGPU' | 'WASM SIMD';
+/** Only the WASM SIMD provider is ever used (see createSession). */
+export type ProviderName = 'WASM SIMD';
 
 export interface AiSession {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -37,7 +44,7 @@ export type OrtModule = Awaited<ReturnType<typeof loadOrt>>;
 
 let ortPromise: Promise<unknown> | null = null;
 
-/** Dynamically load onnxruntime-web (extern-wasm build) exactly once. */
+/** Dynamically load onnxruntime-web (bundle entry) exactly once. */
 export function loadOrt(): Promise<unknown> {
   if (!ortPromise) {
     ortPromise = import('onnxruntime-web/wasm').catch((e: unknown) => {

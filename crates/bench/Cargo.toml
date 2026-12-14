@@ -2,6 +2,8 @@
 name = "kanso-bench"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/WilbertRs/Kanso"
 description = "Convert-Bench: quantitative metrics and HTML diff reports for the Kanso engine"
 
 [[bin]]

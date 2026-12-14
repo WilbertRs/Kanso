@@ -13,6 +13,7 @@ import type {
 } from './lib/types';
 
 const SAMPLES = [
+  { file: 'foliage_landscape.png', label: 'Leafy landscape' },
   { file: 'gradient_silhouette.png', label: 'Sunset portrait' },
   { file: 'alpha_sprite_star.png', label: 'Alpha sprite' },
   { file: 'concentric_rings.png', label: 'Rings & badges' },

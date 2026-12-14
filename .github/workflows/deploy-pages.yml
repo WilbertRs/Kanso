@@ -1,0 +1,71 @@
+name: Deploy to GitHub Pages
+
+# Builds the WASM core + web app and publishes apps/web/dist.
+# The base path is derived from the repository name, so this works for any
+# fork/clone under any owner without edits (a user-site repo named
+# "<owner>.github.io" would need VITE_BASE_PATH="/" instead).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Install Rust toolchain (wasm target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      # Must precede the npm build: src/wasm-pkg is gitignored, so a fresh
+      # checkout has no WASM package for Vite to bundle.
+      - name: Build WASM core
+        run: wasm-pack build crates/wasm --target web --release --out-dir apps/web/src/wasm-pkg
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Build web app
+        working-directory: apps/web
+        env:
+          VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
+        run: npm ci && npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/web/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

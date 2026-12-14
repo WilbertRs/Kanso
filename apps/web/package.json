@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "preview": "vite preview",
     "build:wasm": "wasm-pack build ../../crates/wasm --target web --release --out-dir ../../apps/web/src/wasm-pkg"
   },
@@ -21,6 +22,7 @@
     "@types/node": "^26.6.12",
     "tailwindcss": "^4.3.0",
     "typescript": "^5.9.0",
-    "vite": "^6.4.0"
+    "vite": "^6.4.0",
+    "vitest": "^3.2.7"
   }
 }

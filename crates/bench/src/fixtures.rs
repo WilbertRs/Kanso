@@ -188,8 +188,9 @@ pub fn grid_to_image(grid: &Grid<Srgb8>) -> image::RgbaImage {
 }
 
 /// Even-odd point-in-polygon test for a point at pixel-center coordinates.
-/// Shared by the ring badges, the silhouette character and the alpha star.
-fn point_in_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> bool {
+/// Shared by the ring badges, the silhouette character, the alpha star,
+/// the foliage landscape and the semantic ground-truth builder.
+pub(crate) fn point_in_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> bool {
     let n = verts.len();
     if n < 3 {
         return false;
@@ -488,6 +489,24 @@ fn speckle_hash(x: u32, y: u32) -> u32 {
     ((z ^ (z >> 31)) & 0xFFFF_FFFF) as u32
 }
 
+/// Distant-hill ridge polygon for `foliage_landscape` (Milestone 6:
+/// extracted so the generator and the semantic ground-truth builder in
+/// `semantic.rs` share one definition — behaviour-identical move,
+/// verified by the fixture byte-compare checkpoint). Ridge: 25 samples
+/// of `205 + 14·sin(0.011x) + 8·sin(0.031x + 1.7)` (≈183–227), closed
+/// down to y=300.
+pub(crate) fn hill_polygon() -> Vec<(f32, f32)> {
+    let mut hill: Vec<(f32, f32)> = Vec::with_capacity(26);
+    for i in 0..25 {
+        let hx = i as f32 * (SIZE as f32 / 24.0);
+        let hy = 205.0 + 14.0 * (hx * 0.011).sin() + 8.0 * (hx * 0.031 + 1.7).sin();
+        hill.push((hx, hy));
+    }
+    hill.push((512.0, 300.0));
+    hill.push((0.0, 300.0));
+    hill
+}
+
 /// Layered landscape torture test for Milestone 5 texture clumping: sky
 /// gradient, distant hill, a dense multi-tone leafy canopy (high-frequency
 /// 1–3px speckle in five leaf tones over shadow gaps), grass foreground and
@@ -509,14 +528,7 @@ pub fn foliage_landscape() -> Grid<Srgb8> {
         .map(|(t, c)| (*t, Oklab::from_srgb8(c)))
         .collect();
     // Distant hill: smooth blue-green ridge polygon across the frame.
-    let mut hill: Vec<(f32, f32)> = Vec::with_capacity(26);
-    for i in 0..25 {
-        let hx = i as f32 * (SIZE as f32 / 24.0);
-        let hy = 205.0 + 14.0 * (hx * 0.011).sin() + 8.0 * (hx * 0.031 + 1.7).sin();
-        hill.push((hx, hy));
-    }
-    hill.push((512.0, 300.0));
-    hill.push((0.0, 300.0));
+    let hill = hill_polygon();
     let hill_col = Srgb8::rgb(104, 142, 118);
     // Five leaf tones (sunlit → shadow) with strong L spread so XDoG sees
     // the speckle as real edges — exactly the confetti trigger.

@@ -2,6 +2,8 @@
 name = "kanso-wasm"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/WilbertRs/Kanso"
 description = "Thin wasm-bindgen bridge exposing the Kanso core to Web Workers"
 
 [lib]

@@ -1,14 +1,25 @@
-// SegFormer-B0 ADE20K inference glue (Milestone 5): stretch-preprocess to
-// 512×512, ImageNet-normalize to CHW float32, run the session, argmax the
-// class logits into a 128×128 label map (dims always read from the output
-// tensor at runtime — never hardcoded).
+// SegFormer-B0 ADE20K inference glue (Milestones 5–6): aspect-preserving
+// letterbox-preprocess to 512×512 (ImageNet-mean padding), ImageNet-
+// normalize to CHW float32, run the session, argmax the class logits, then
+// inverse-crop the label grid back to the active region (e.g. 128×72 for a
+// 16:9 photo). Output dims are always read from the tensor at runtime —
+// never hardcoded.
 //
 // Determinism boundary: canvas scaling may differ by browser engine, and
-// argmax ties resolve first-max-wins. These maps are *inputs* to the
-// deterministic Rust core, so the core invariant (identical image +
-// config + maps ⇒ bit-identical output, native and WASM) still holds.
+// argmax ties resolve first-max-wins. The letterbox rect/crop math itself
+// is pure integer geometry (see letterbox.ts, unit-tested). These maps are
+// *inputs* to the deterministic Rust core, so the core invariant
+// (identical image + config + maps ⇒ bit-identical output, native and
+// WASM) still holds. Square inputs take the identity rect — pixel-identical
+// to the pre-M6 stretch path.
 
 import type { AiSession } from './onnx';
+import {
+  LETTERBOX_FILL_RGB,
+  cropLabels,
+  cropRectForOutput,
+  letterboxRect,
+} from './letterbox';
 
 /** SegFormer-B0 ADE20K canonical input edge (model card: 512×512). */
 export const SEG_INPUT_SIZE = 512;
@@ -17,11 +28,11 @@ const IMAGE_MEAN = [0.485, 0.456, 0.406];
 const IMAGE_STD = [0.229, 0.224, 0.225];
 
 /**
- * Stretch-resize RGBA to 512×512 (canvas bilinear) and pack normalized
- * CHW float32. Aspect distortion is accepted: the semantic maps stretch
- * back through the core's centre-aligned resize, and B0 was trained on
- * 512² crops. (Letterbox + inverse-crop is a Milestone 6 candidate if
- * portrait photos segment poorly.)
+ * Aspect-preserving letterbox of RGBA into 512×512 (canvas bilinear,
+ * ImageNet-mean centred padding), packed as normalized CHW float32.
+ * See `letterbox.ts` for the rect geometry; the padding is cropped away
+ * after inference (`runSegformer`), so its exact value only needs to be
+ * in-distribution (≈0 after normalization).
  */
 export function preprocessSegformer(
   rgba: Uint8Array,
@@ -42,13 +53,19 @@ export function preprocessSegformer(
   srcBytes.set(rgba.subarray(0, width * height * 4));
   const src = new ImageData(srcBytes, width, height);
   ctx.putImageData(src, 0, 0);
-  // Stretch to 512×512 via a temp canvas so smoothing applies (putImageData
-  // itself never smooths).
+  // Letterbox into the 512×512 target via a temp canvas so smoothing
+  // applies (putImageData itself never smooths). The native canvas is
+  // `width×height` of source content anchored at (0,0) of a 512 canvas —
+  // the 9-arg drawImage below uses the explicit native source rect.
   const stretched = new OffscreenCanvas(SEG_INPUT_SIZE, SEG_INPUT_SIZE);
   const sctx = stretched.getContext('2d');
   if (!sctx) throw new Error('2d context unavailable for AI preprocessing');
   sctx.imageSmoothingEnabled = true;
-  sctx.drawImage(canvas, 0, 0, SEG_INPUT_SIZE, SEG_INPUT_SIZE);
+  const [fr, fg, fb] = LETTERBOX_FILL_RGB;
+  sctx.fillStyle = `rgb(${fr},${fg},${fb})`;
+  sctx.fillRect(0, 0, SEG_INPUT_SIZE, SEG_INPUT_SIZE);
+  const rect = letterboxRect(width, height, SEG_INPUT_SIZE);
+  sctx.drawImage(canvas, 0, 0, width, height, rect.x, rect.y, rect.w, rect.h);
   const px = sctx.getImageData(0, 0, SEG_INPUT_SIZE, SEG_INPUT_SIZE).data;
 
   const plane = SEG_INPUT_SIZE * SEG_INPUT_SIZE;
@@ -74,10 +91,11 @@ export interface SegformerResult {
 }
 
 /**
- * Run SegFormer and argmax class axis → label map. Input/output tensor
- * names come from `session.inputNames[0]` / `outputNames[0]` (never
- * hardcoded), and the output geometry is derived from `out.dims` at
- * runtime (tolerates `[1,150,128,128]` and `[150,H,W]` layouts).
+ * Run SegFormer and argmax class axis → letterbox-cropped label map.
+ * Input/output tensor names come from `session.inputNames[0]` /
+ * `outputNames[0]` (never hardcoded), and the output geometry is derived
+ * from `out.dims` at runtime (tolerates `[1,150,128,128]` and `[150,H,W]`
+ * layouts). The crop factor is derived per-axis from those dims.
  */
 export async function runSegformer(
   ai: AiSession,
@@ -129,5 +147,15 @@ export async function runSegformer(
     }
     labels[p] = bestClass;
   }
-  return { labels, outW, outH, ms };
+  // Inverse-crop the letterbox padding: map the input rect onto the
+  // output grid (factors from the runtime dims) and row-copy it out.
+  // Square inputs crop identically (full grid).
+  const crop = cropRectForOutput(
+    letterboxRect(width, height, SEG_INPUT_SIZE),
+    outW,
+    outH,
+    SEG_INPUT_SIZE,
+  );
+  const cropped = cropLabels(labels, outW, outH, crop);
+  return { labels: cropped.labels, outW: cropped.outW, outH: cropped.outH, ms };
 }

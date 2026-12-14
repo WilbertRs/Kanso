@@ -32,9 +32,9 @@ Input RGBA8 Image
 
 &#x20;  │  ├─ Pure Math Path: XDoG edge\_map + Local Contrast/Spectral Saliency
 
-&#x20;  │  └─ AI Assist Path (Optional ONNX): TEED/PiDiNet edge\_map + Tiny Saliency map
+&#x20;  │  └─ AI Assist Path (Optional ONNX): SegFormer semantic edge/importance/flatten maps (M5; TEED/PiDiNet legacy)
 
-&#x20;  │  Output: edge\_map \[0..1], importance\_map \[0..1], polarity\_map \[-1..1]
+&#x20;  │  Output: edge\_map \[0..1], importance\_map \[0..1], polarity\_map \[-1..1], flatten\_map \[0..1] (AI path)
 
 &#x20;  ▼
 
@@ -139,12 +139,15 @@ pub struct Grid<T> {
 
 
 /// Optional maps injected by browser ONNX Runtime Web or native ONNX runner.
+/// Any resolution >=1x1; core resamples once to working resolution.
 
 pub struct ExternalMaps {
 
-&#x20;   pub edge\_map: Option<Grid<f32>>,       // \[0.0, 1.0], working resolution
+&#x20;   pub edge\_map: Option<Grid<f32>>,       // \[0.0, 1.0], any resolution >=1x1
 
-&#x20;   pub importance\_map: Option<Grid<f32>>, // \[0.0, 1.0], working resolution
+&#x20;   pub importance\_map: Option<Grid<f32>>, // \[0.0, 1.0], any resolution >=1x1
+
+&#x20;   pub flatten\_map: Option<Grid<f32>>,    // \[0.0, 1.0], any resolution >=1x1
 
 }
 
@@ -220,11 +223,13 @@ pub struct DebugArtifacts {
 
 \* \*\*AI Assist Path (ONNX Injection):\*\*
 
-\* If `ExternalMaps.edge\_map` is provided (from TEED/PiDiNet), blend with XDoG: `edge = max(neural\_edge, 0.35 \* xdog\_edge)` to retain crisp micro-lines.
+\* If `ExternalMaps.edge\_map` is provided (from TEED/PiDiNet) and no `flatten\_map` is present, blend with XDoG: `edge = max(neural\_edge, 0.35 \* xdog\_edge)` to retain crisp micro-lines. (Legacy path — see Milestone 5 update below for the semantic branch.)
 
-\* If `ExternalMaps.importance\_map` is provided (from tiny saliency model), map foreground to $\[0.75, 1.0]$ and background to $\[0.15, 0.35]$.
+\* If `ExternalMaps.importance\_map` is provided (from tiny saliency model), map foreground to $\[0.75, 1.0]$ and background to $\[0.15, 0.35]$. (Legacy bands — Milestone 5 replaces this with the smooth three-band remap below.)
 
 \* \*\*Milestone 5 update — semantic mode (SegFormer) + texture clumping:\*\* All external maps (`edge\_map`, `importance\_map`, `flatten\_map`) may be supplied at *any resolution ≥1×1* (e.g. 128×128 SegFormer output); `kanso-core` bilinearly resamples them to working resolution once (metadata only — never cell colours). When `flatten\_map` is present, edge blending branches to a spatially-varying floor: `edge = max(ext\_edge, clutter\_gated\_xdog \* (1.0 − 0.85 \* flatten\_map))` — SegFormer only emits inter-class boundaries, so hero interiors (flatten 0.08) keep ~93% XDoG detail (eyes, seams) while foliage interiors (flatten 0.85) crush to ~15–28% after the clutter gate; class boundaries win at `ext\_edge = 1.0`. The legacy 0.35 floor above applies only when `flatten\_map` is absent (TEED-style). Importance remaps smoothly through three bands — background `[0.12, 0.28]`, mid `[0.45, 0.70]`, foreground `[0.75, 1.0]` — with no cliff. Stage 1 gains per-pixel effective suppress `f_eff = clamp(texture_suppress + 0.55·flatten − 0.65·ext_edge, 0, 1)`: the centre-detail safeguard disables only above 0.70 (semantic evidence required — the scalar alone never destroys line art), and a Stage 1b bilateral relax pass (ramp 0.65→0.95) plus Stage 2's local edge-density clutter gate clump saturated texture patches (foliage/gravel) into bold 2–3 tone clusters while isolated contours stay untouched.
+
+\* \*\*Milestone 6 update — letterboxed segmentation:\*\* The browser SegFormer input is aspect-preserving letterboxed into 512×512 (ImageNet-mean padding) and the 128×128 label grid is inverse-cropped to the active region (e.g. 128×72 for 16:9) before map synthesis, so semantic maps arrive at the photo's true aspect. `kanso-core` needs no changes — cropped non-square maps are first-class (see the any-resolution contract above). Convert-Bench gains a `kanso_semantic_sim` runner that injects ground-truth semantic maps (from fixture geometry) as an offline oracle ceiling for semantic guidance.
 
 
 
@@ -420,21 +425,19 @@ Main Thread (React/Vite UI)
 
 &#x20;       ▼
 
-Web Worker (`worker/pipeline.worker.ts`)
+Web Worker (`worker/kanso.worker.ts`)
 
 &#x20; ├─ Step A (If AI Assist ON):
 
-&#x20; │    onnxruntime-web (WebGPU -> WASM SIMD fallback)
+&#x20; │    onnxruntime-web (WASM SIMD EP only — WebGPU deliberately not attempted: ORT backend init is one-shot and a WebGPU failure poisons the WASM fallback)
 
-&#x20; │    Loads cached quantized ONNX model from IndexedDB:
+&#x20; │    Loads SegFormer-B0 ADE20K quantized model (\~4.4 MB) from IndexedDB (streaming download from Hugging Face Hub on first enable, cached permanently; zero uploads):
 
-&#x20; │      - `teed\_tiny\_fp16.onnx` (\~250 KB) -> edge\_map
-
-&#x20; │      - `saliency\_tiny\_int8.onnx` (\~2–4 MB, optional) -> importance\_map
+&#x20; │      - letterboxed 512x512 input -> inverse-cropped label grid (e.g. 128x72 for 16:9) -> edge\_map + importance\_map + flatten\_map
 
 &#x20; └─ Step B:
 
-&#x20;      kanso-wasm (`convert\_with\_maps(rgba, w, h, config, edge\_map, importance\_map)`)
+&#x20;      kanso-wasm (`convert\_image(rgba, w, h, configJson, edge, importance, flatten)` — maps at any resolution >=1x1, core resamples)
 
 &#x20;      Returns: PixelArtResult + Palette + DebugArtifacts + Timings
 
@@ -448,13 +451,13 @@ Web Worker (`worker/pipeline.worker.ts`)
 
 
 
-\* \*\*`photo-abstract` (Default):\*\* Kuwahara radius 3, Importance weight 3.5, Joint Refinement 3 iters, Full Protected Cleanup, No Dither.
+\* \*\*`photo-abstract` (Default):\*\* Kuwahara radius 3, Importance weight 3.5, Texture suppress 0.65 (M5 clumping), Palette 32, Joint Refinement 3 iters, Full Protected Cleanup, No Dither.
 
-\* \*\*`illustration-crisp`:\*\* Kuwahara radius 1, Strong Polarity XDoG, Anti-Jaggies + Sel-Out ON, Palette 16–32.
+\* \*\*`illustration-crisp`:\*\* Kuwahara radius 1, Strong Polarity XDoG, Texture suppress 0.10 (line art protected), Anti-Jaggies + Sel-Out ON, Palette 24.
 
-\* \*\*`retro-console`:\*\* Hard snap to selected classic palette (PICO-8 / Game Boy / Endesga 32), Edge-Gated Bayer 4x4 ON.
+\* \*\*`retro-console`:\*\* Snap to classic palette (defaults to PICO-8 preset; Game Boy / Endesga 32 / Sweetie 16 selectable), Texture suppress 0.50, Palette 16, Edge-Gated Bayer 4x4 ON.
 
-\* \*\*`sprite-sheet`:\*\* Alpha-strict mode (binary alpha threshold), Strong outer silhouette protection, Sel-Out ON.
+\* \*\*`sprite-sheet`:\*\* Alpha-strict mode (binary alpha threshold), Texture suppress 0.0 (every sprite pixel protected), Palette 16, Strong outer silhouette protection, Sel-Out ON.
 
 
 
@@ -496,31 +499,19 @@ Ini yang akan bikin repo GitHub kamu disegani engineer dan sekaligus menjadi "ra
 
 
 
-\### 2. Daftar 16 Test Fixtures (`fixtures/manifest.json`)
+\### 2. Daftar Test Fixtures (`fixtures/manifest.json`)
 
+Seluruh gambar uji adalah \*\*Generated Synthetic\*\* (CC0-safe, di-commit ke GitHub tanpa masalah hak cipta). Milestone 6 mengoreksi daftar lama (klaim 16) menjadi daftar aktual: \*\*5 fixture\*\* deterministik 512×512 → target 64×64, palette 16 (`fixtures.rs::entries()`):
 
+| Fixture | Kategori | Tantangan Spesifik yang Diuji |
+|---|---|---|
+| `diag_lines` | synthetic-torture | Garis diagonal 1–3px gelap \& terang (uji polaritas + safeguard) |
+| `concentric_rings` | synthetic-torture | Cincin konsentris + badge poligon (uji anti-blur ABSI) |
+| `gradient_silhouette` | synthetic-torture | Gradasi Oklab + siluet dengan highlight mata 2px (uji protection mask) |
+| `alpha_sprite_star` | synthetic-alpha | Sprite transparan AA (uji halo alpha); berjalan profil `sprite-sheet` |
+| `foliage_landscape` | synthetic-photo | Lanskap berlapis: langit, bukit, kanopi daun speckle, rumput, papan nama kayu (uji texture clumping M5 + semantic-sim oracle M6) |
 
-Semua gambar uji wajib berlisensi \*\*CC0 / Public Domain / Generated Synthetic\*\* supaya aman di-commit ke GitHub tanpa masalah hak cipta:
-
-
-
-| Kategori | Jumlah | Target Resolusi Uji | Tantangan Spesifik yang Diuji |
-
-|---|---|---|---|
-
-| \*\*Potret Wajah Manusia\*\* | 3 gambar | 64×64, 96×96 | Mata 1px tidak boleh hilang oleh cleanup; warna kulit tidak boleh "lumpur". |
-
-| \*\*Ilustrasi Anime / Karakter 2D\*\* | 3 gambar | 64×64, 128×128 | Line art tipis gelap harus tetap nyambung, rambut cel-shaded tetap rapi. |
-
-| \*\*Objek / Produk / Makanan\*\* | 3 gambar | 48×48, 64×64 | Siluet kontras, \*highlight\* putih terang di atas objek gelap (menguji Polarity-Aware). |
-
-| \*\*Lanskap \& Arsitektur\*\* | 3 gambar | 128×72, 160×90 | Dedaunan \& awan (uji flattening), garis perspektif gedung (uji anti-jaggies). |
-
-| \*\*Sprite Transparan (PNG Alpha)\*\* | 2 gambar | 32×32, 64×64 | Pinggiran alpha tidak boleh menghasilkan \*halo\* gelap/putih. |
-
-| \*\*Synthetic Torture Tests\*\* | 2 gambar | 64×64 | Garis diagonal 1px gelap \& terang, lingkaran konsentris, gradasi halus (uji matematis murni tanpa ambigu). |
-
-
+Foto lanskap nyata dapat ditambahkan lewat `kanso-bench --extra-dir <path>` (png/jpg/webp, profil PhotoAbstract).
 
 \### 3. Output Laporan HTML (`target/bench-report/index.html`)
 
@@ -528,7 +519,7 @@ Setiap kali `kanso-bench` dijalankan, ia menghasilkan satu file HTML mandiri (ta
 
 \* \*\*Scorecard Ringkasan:\*\* Tabel perbandingan metrik versi saat ini vs baseline (\*Box Downsample + RGB Median Cut\* dan \*Nearest Neighbor\*).
 
-\* \*\*Visual Grid Side-by-Side:\*\* Original → Naive Box-Blur Baseline → Kanso Pure Math → Kanso + ONNX Assist (dengan zoom \*nearest-neighbor\* 4× agar piksel terlihat jelas).
+\* \*\*Visual Grid Side-by-Side:\*\* Original → Naive Box-Blur Baseline → Nearest Neighbor → Kanso Pre-Cleanup (S1-4) → Kanso M5 (S1-6) → Kanso Semantic-Sim (oracle, hanya foliage) (dengan zoom \*nearest-neighbor\* agar piksel terlihat jelas).
 
 \* \*\*Debug Layer Inspector:\*\* Thumbnail `edge\_map`, `importance\_map`, dan `protection\_mask` untuk mendiagnosis regresi secara instan.
 
@@ -588,15 +579,17 @@ Jangan suruh AI agent membuat semuanya dalam satu prompt raksasa—kualitasnya b
 
 \### Milestone 5 — Integrasi AI ONNX Lokal di Browser (Mode "AI Assist")
 
-\* \*\*Scope:\*\* Sediakan skrip ekspor satu kali (Python) untuk mengambil \*pretrained weights\* open-source \*\*TEED\*\* (\~250 KB) dan model saliency ringan → ekspor ke `.onnx` terkuantisasi (FP16/INT8). Integrasikan `onnxruntime-web` (WebGPU + WASM fallback) di Web Worker dengan caching `IndexedDB`, lalu sambungkan outputnya ke `ExternalMaps` di `kanso-wasm`.
+\* \*\*Scope (as shipped):\*\* Zero-setup browser semantic AI: `onnxruntime-web` di Web Worker mengunduh SegFormer-B0 ADE20K terkuantisasi (~4.4 MB) dari Hugging Face Hub sekali, cache permanen di IndexedDB, lalu menghasilkan 3 peta (`edge_map`, `importance_map`, `flatten_map`) untuk `ExternalMaps` — tanpa skrip Python/manual compile sama sekali. Ditambah upgrade pure-math anti-clutter (texture clumping) + fixture `foliage_landscape`.
 
-\* \*\*Gate Lulus:\*\* Toggle \*\*AI Assist ON/OFF\*\* berjalan mulus di browser; pada kategori foto potret \& lanskap kompleks di `Convert-Bench`, Silhouette IoU dan Importance-Weighted $\\Delta E$ meningkat nyata dibanding Pure Math saja—dengan 0% artefak \*mixels\*.
+\* \*\*Gate Lulus:\*\* Toggle \*\*AI Assist ON/OFF\*\* berjalan mulus di browser (termasuk GitHub Pages tanpa COOP/COEP — WASM SIMD single-thread); peta semantik di-cache per gambar (inferensi sekali per gambar); pada `foliage_landscape` Stray-Pixel Ratio turun ke 0.67% pure-math (0.33% oracle semantik) vs 6.40% nearest-neighbor — dengan 0% artefak \*mixels\* (AI tidak pernah menghasilkan piksel).
 
 
 
 \### Milestone 6 — Polish, Dokumentasi \& Publikasi GitHub
 
-\* \*\*Scope:\*\* Deploy demo live ke GitHub Pages otomatis via GitHub Actions, tulis `README.md` dengan perbandingan visual \*Kanso vs Box-Blur vs PixelOE/Pyxelate\* dan tabel angka `Convert-Bench`, plus rilis binary CLI v0.1.0.
+\* \*\*Scope:\*\* Deploy demo live ke GitHub Pages otomatis via GitHub Actions (`deploy-pages.yml` dengan base-path otomatis per repo), tulis `README.md` dengan perbandingan visual \*Kanso vs Box-Blur vs Nearest\* dan tabel angka `Convert-Bench` (termasuk kolom oracle `kanso_semantic_sim`), rilis binary CLI v0.1.0 lintas platform (`release.yml`), letterbox SegFormer untuk rasio aspek non-square, dan slimming build web (dist 50.3 MB → ~12.9 MB).
+
+\* \*\*Gate Lulus:\*\* Keenam gate kualitas hijau (fmt, clippy `-D warnings`, `cargo test` + `npm test`, bench smoke 5 fixture, wasm-pack, typecheck+build dengan seluruh aset HTTP 200 di root maupun subpath), dist ≤ ~13 MB, `docs/assets/` < 400 KB, dan angka README dapat direproduksi dari satu run `kanso-bench`.
 
 
 

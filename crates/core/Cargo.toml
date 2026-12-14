@@ -2,6 +2,8 @@
 name = "kanso-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/WilbertRs/Kanso"
 description = "Deterministic, semantics-aware image-to-pixel-art conversion engine (pure Rust, WASM-compatible)"
 
 # Zero dependencies by default: kanso-core must compile cleanly to
