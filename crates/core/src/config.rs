@@ -8,9 +8,67 @@
 //! comparisons like `x < 0.0` are `false` for NaN, so range checks alone
 //! would silently admit NaN weights.
 
+use crate::color::Srgb8;
 use crate::error::KansoError;
 
-/// Named conversion presets. See [`PipelineConfig::from_profile`] for the
+/// Named classic palettes usable as a fixed Stage 4 palette instead of
+/// Wu synthesis (see [`PaletteMode::Preset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PalettePreset {
+    /// PICO-8 default palette (16 colours).
+    Pico8,
+    /// Game Boy palette (4 colours).
+    GameBoy,
+    /// Sweetie-16 palette (16 colours).
+    Sweetie16,
+    /// Endesga 32 palette (32 colours).
+    #[default]
+    Endesga32,
+}
+
+impl PalettePreset {
+    /// Stable lowercase name (`pico8`, `gameboy`, `sweetie16`, `endesga32`).
+    pub fn as_str(&self) -> &str {
+        match self {
+            PalettePreset::Pico8 => "pico8",
+            PalettePreset::GameBoy => "gameboy",
+            PalettePreset::Sweetie16 => "sweetie16",
+            PalettePreset::Endesga32 => "endesga32",
+        }
+    }
+
+    /// Parse a palette name. Accepts the [`PalettePreset::as_str`] form and
+    /// hyphenated spellings (`pico-8`, `sweetie-16`, `endesga-32`,
+    /// `game-boy`); matching is exact, anything else is an
+    /// [`KansoError::InvalidConfig`].
+    pub fn parse(s: &str) -> Result<PalettePreset, KansoError> {
+        match s {
+            "pico8" | "pico-8" => Ok(PalettePreset::Pico8),
+            "gameboy" | "game-boy" => Ok(PalettePreset::GameBoy),
+            "sweetie16" | "sweetie-16" => Ok(PalettePreset::Sweetie16),
+            "endesga32" | "endesga-32" => Ok(PalettePreset::Endesga32),
+            "auto" => Err(KansoError::InvalidConfig(
+                "\"auto\" means synthesize a palette (PaletteMode::Synthesized), not a preset"
+                    .into(),
+            )),
+            other => Err(KansoError::InvalidConfig(format!(
+                "unknown palette \"{other}\" (expected auto, pico8, gameboy, sweetie16 or endesga32)"
+            ))),
+        }
+    }
+}
+
+/// How Stage 4 obtains its palette.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum PaletteMode {
+    /// Synthesize from the image with the importance-weighted Wu quantizer.
+    #[default]
+    Synthesized,
+    /// Snap to a built-in classic palette ([`PalettePreset`]).
+    Preset(PalettePreset),
+    /// Snap to a caller-supplied palette (1..=256 colours, validated).
+    Custom(Vec<Srgb8>),
+}
 /// parameter values each preset expands to.
 ///
 /// [`PipelineConfig::from_profile`]: PipelineConfig::from_profile
@@ -94,6 +152,22 @@ pub struct PipelineConfig {
     pub anti_jaggies: bool,
     /// Enable selective outlining (Stage 6d).
     pub sel_out: bool,
+    /// Stage 0 cap on the working image's long edge in pixels
+    /// (`1..=16384`, default 1024). Inputs above the cap are area-downscaled
+    /// in LinearRgb; smaller inputs pass through unchanged.
+    pub max_working_long_edge: u32,
+    /// Stage 3 weak-edge threshold on the normalized XDoG `edge_map`
+    /// (`0.0..=1.0`): pixels above it join the polarity-expansion pool.
+    pub edge_tau: f32,
+    /// Stage 3 strong-edge threshold (`0.0..=1.0`): a patch whose maximum
+    /// edge exceeds it (with enough contour coverage) uses edge-medoid
+    /// seeding instead of the spatial centre-weighted medoid.
+    pub strong_edge_tau: f32,
+    /// Enable the optional OKLCh hue shift in Stage 4 (shadows toward cool
+    /// violet, highlights toward warm yellow). Off in all presets.
+    pub hue_shift: bool,
+    /// Palette source for Stage 4 (synthesized, preset, or custom).
+    pub palette_mode: PaletteMode,
 }
 
 impl Default for PipelineConfig {
@@ -152,6 +226,16 @@ impl PipelineConfig {
             refine_iterations,
             anti_jaggies: true,
             sel_out,
+            // Milestone 2 additions: shared pipeline defaults for every
+            // preset. 1024px working cap keeps 4K inputs affordable while
+            // leaving 512px fixtures untouched; edge taus sit well above
+            // XDoG background noise (~0.05) and below strong contours;
+            // hue shifting is an opt-in artistic step, off by default.
+            max_working_long_edge: 1024,
+            edge_tau: 0.35,
+            strong_edge_tau: 0.60,
+            hue_shift: false,
+            palette_mode: PaletteMode::Synthesized,
         }
     }
 
@@ -209,6 +293,36 @@ impl PipelineConfig {
                 "palette_merge_tau must be finite and in 0.0..=0.5, got {}",
                 self.palette_merge_tau
             )));
+        }
+        // Working-resolution cap: 0 is meaningless; 16384 (16K) is far past
+        // any plausible input while still bounding Stage 0 allocations.
+        if self.max_working_long_edge == 0 || self.max_working_long_edge > 16384 {
+            return Err(KansoError::InvalidConfig(format!(
+                "max_working_long_edge must be in 1..=16384, got {}",
+                self.max_working_long_edge
+            )));
+        }
+        // Edge taus index the normalized [0,1] XDoG map; NaN would silently
+        // disable both Stage 3 branches, so finiteness is explicit.
+        for (name, v) in [
+            ("edge_tau", self.edge_tau),
+            ("strong_edge_tau", self.strong_edge_tau),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(KansoError::InvalidConfig(format!(
+                    "{name} must be finite and in 0.0..=1.0, got {v}"
+                )));
+            }
+        }
+        // Custom palettes must be non-empty and byte-indexable (<=256),
+        // mirroring the synthesized palette_size bound.
+        if let PaletteMode::Custom(colors) = &self.palette_mode {
+            if colors.is_empty() || colors.len() > 256 {
+                return Err(KansoError::InvalidConfig(format!(
+                    "palette_mode custom palette must have 1..=256 colours, got {}",
+                    colors.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -308,6 +422,14 @@ mod tests {
         reject(&|c| c.palette_merge_tau = 0.51);
         reject(&|c| c.palette_merge_tau = f32::NAN);
         reject(&|c| c.palette_merge_tau = f32::INFINITY);
+        reject(&|c| c.max_working_long_edge = 0);
+        reject(&|c| c.max_working_long_edge = 16385);
+        reject(&|c| c.edge_tau = -0.1);
+        reject(&|c| c.edge_tau = 1.1);
+        reject(&|c| c.edge_tau = f32::NAN);
+        reject(&|c| c.strong_edge_tau = f32::INFINITY);
+        reject(&|c| c.palette_mode = PaletteMode::Custom(Vec::new()));
+        reject(&|c| c.palette_mode = PaletteMode::Custom(vec![Srgb8::BLACK; 257]));
 
         // Boundary values that must be accepted.
         let mut edge = base.clone();
@@ -320,6 +442,16 @@ mod tests {
         edge.palette_size = 1;
         edge.palette_merge_tau = 0.0;
         assert!(edge.validate().is_ok());
+        // Milestone 2 boundary values.
+        let mut ok2 = base.clone();
+        ok2.max_working_long_edge = 1;
+        ok2.edge_tau = 0.0;
+        ok2.strong_edge_tau = 1.0;
+        ok2.palette_mode = PaletteMode::Custom(vec![Srgb8::WHITE]);
+        assert!(ok2.validate().is_ok());
+        ok2.max_working_long_edge = 16384;
+        ok2.palette_mode = PaletteMode::Custom(vec![Srgb8::BLACK; 256]);
+        assert!(ok2.validate().is_ok());
     }
 
     #[test]
@@ -351,5 +483,41 @@ mod tests {
         // No silent case-folding or trimming tricks.
         assert!(Profile::parse("Photo-Abstract").is_err());
         assert!(Profile::parse(" photo-abstract").is_err());
+    }
+
+    #[test]
+    fn milestone2_defaults_in_all_presets() {
+        for p in [
+            Profile::PhotoAbstract,
+            Profile::IllustrationCrisp,
+            Profile::RetroConsole,
+            Profile::SpriteSheet,
+        ] {
+            let c = PipelineConfig::from_profile(p);
+            assert_eq!(c.max_working_long_edge, 1024, "{p:?}");
+            assert_eq!(c.edge_tau, 0.35, "{p:?}");
+            assert_eq!(c.strong_edge_tau, 0.60, "{p:?}");
+            assert!(!c.hue_shift, "{p:?}");
+            assert_eq!(c.palette_mode, PaletteMode::Synthesized, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn palette_preset_parse_round_trip() {
+        for (p, names) in [
+            (PalettePreset::Pico8, ["pico8", "pico-8"]),
+            (PalettePreset::GameBoy, ["gameboy", "game-boy"]),
+            (PalettePreset::Sweetie16, ["sweetie16", "sweetie-16"]),
+            (PalettePreset::Endesga32, ["endesga32", "endesga-32"]),
+        ] {
+            assert_eq!(PalettePreset::parse(p.as_str()).unwrap(), p);
+            for n in names {
+                assert_eq!(PalettePreset::parse(n).unwrap(), p, "{n}");
+            }
+        }
+        assert!(PalettePreset::parse("auto").is_err());
+        assert!(PalettePreset::parse("resurrect64").is_err());
+        assert!(PalettePreset::parse("").is_err());
+        assert!(PalettePreset::parse("PICO8").is_err(), "no case folding");
     }
 }

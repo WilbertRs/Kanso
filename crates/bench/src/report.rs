@@ -1,26 +1,35 @@
 //! Self-contained HTML Convert-Bench report: dark theme, inline CSS,
-//! triptych (original / box-blur / nearest) per fixture with pixelated
-//! rendering and a checkerboard behind transparent pixels. Images are
-//! embedded as base64 PNG data URIs so the report needs no server.
+//! quadtych (original / box-blur / nearest / kanso_m2) per fixture with
+//! pixelated rendering and a checkerboard behind transparent pixels,
+//! plus a debug layer row (flattened, edge map, importance map, palette
+//! swatches) for the Kanso run. Images are embedded as base64 PNG data
+//! URIs so the report needs no server.
 
 use std::io::Cursor;
 use std::path::Path;
 
 use image::ImageEncoder;
-use kanso_core::{Grid, Srgb8};
+use kanso_core::{DebugArtifacts, Grid, Srgb8};
 
 use crate::baselines::sample_nearest;
 use crate::fixtures::ManifestEntry;
 use crate::metrics::MetricSet;
 
-/// One fixture's inputs and both baseline outputs with their metrics.
+/// One fixture's inputs, all three runner outputs with their metrics,
+/// and the Kanso debug artifacts for the debug layer row.
 pub struct BenchRow {
     pub entry: ManifestEntry,
     pub original: Grid<Srgb8>,
     pub box_blur: Grid<Srgb8>,
     pub nearest: Grid<Srgb8>,
+    pub kanso: Grid<Srgb8>,
     pub box_metrics: MetricSet,
     pub nearest_metrics: MetricSet,
+    pub kanso_metrics: MetricSet,
+    /// Stage 4 palette, rendered as swatch chips in the debug row.
+    pub kanso_palette: Vec<Srgb8>,
+    /// Full debug artifacts (flattened / edge / importance thumbnails).
+    pub kanso_debug: Option<Box<DebugArtifacts>>,
 }
 
 /// RFC 4648 base64 alphabet (standard, with padding).
@@ -71,6 +80,36 @@ fn fmt2(v: f32) -> String {
     format!("{v:.2}")
 }
 
+/// Visualise a `[0,1]` f32 map (edge/importance) as an opaque grayscale
+/// grid: 0 → black, 1 → white, clamped defensively.
+fn gray_viz(map: &Grid<f32>) -> Grid<Srgb8> {
+    Grid {
+        width: map.width,
+        height: map.height,
+        data: map
+            .data
+            .iter()
+            .map(|v| {
+                let g = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                Srgb8::rgb(g, g, g)
+            })
+            .collect(),
+    }
+}
+
+/// Render a palette as inline HTML swatch chips with hex labels.
+fn palette_swatches(palette: &[Srgb8]) -> String {
+    let mut html = String::from("<div class=\"swatches\">\n");
+    for c in palette {
+        html.push_str(&format!(
+            "<span class=\"swatch\" style=\"background:#{:02X}{:02X}{:02X}\" title=\"#{:02X}{:02X}{:02X}\"></span>\n",
+            c.r, c.g, c.b, c.r, c.g, c.b
+        ));
+    }
+    html.push_str("</div>\n");
+    html
+}
+
 /// Encode a grid as a `data:image/png;base64,...` URI. PNG encoding of a
 /// consistent grid cannot fail in practice; on the unexpected error path we
 /// fall back to a 1x1 transparent PNG so the report still renders.
@@ -114,9 +153,11 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
          figure{margin:0} figcaption{margin-top:.4rem;color:#9aa7b4}\n\
          img.pixelated{image-rendering:pixelated;border:1px solid #2b333c}\n\
          .checkerboard{background:conic-gradient(#3a3f46 25%,#22262c 0 50%,#3a3f46 0 75%,#22262c 0);background-size:16px 16px}\n\
+         .swatches{display:flex;flex-wrap:wrap;gap:2px;max-width:384px}\n\
+         .swatch{display:inline-block;width:22px;height:22px;border:1px solid #2b333c}\n\
          </style>\n</head>\n<body>\n<h1>Kanso Convert-Bench Report</h1>\n\
-         <p class=\"meta\">Milestone 1 baselines: Naive Box-Blur vs Nearest Neighbor. \
-         See ARCHITECTURE.md section 4 for metric definitions.</p>\n",
+         <p class=\"meta\">Milestone 2: Naive Box-Blur vs Nearest Neighbor vs Kanso M2 (Stages 0-4), \
+         measured against calibrated references. See ARCHITECTURE.md section 4 for metric definitions.</p>\n",
     );
 
     for row in rows {
@@ -132,46 +173,59 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
         ));
 
         html.push_str(
-            "<table>\n<tr><th>Metric</th><th>Naive Box-Blur</th><th>Nearest Neighbor</th></tr>\n",
+            "<table>\n<tr><th>Metric</th><th>Naive Box-Blur</th><th>Nearest Neighbor</th><th>Kanso M2</th></tr>\n",
         );
-        let metric_rows: [(&str, f32, f32); 6] = [
+        let metric_rows: [(&str, f32, f32, f32); 7] = [
             (
                 "Silhouette IoU",
                 row.box_metrics.silhouette_iou,
                 row.nearest_metrics.silhouette_iou,
+                row.kanso_metrics.silhouette_iou,
             ),
             (
                 "Importance-Weighted DeltaE (Oklab)",
                 row.box_metrics.weighted_delta_e,
                 row.nearest_metrics.weighted_delta_e,
+                row.kanso_metrics.weighted_delta_e,
             ),
             (
                 "Stray-Pixel Ratio (%)",
                 row.box_metrics.stray_pixel_ratio,
                 row.nearest_metrics.stray_pixel_ratio,
+                row.kanso_metrics.stray_pixel_ratio,
             ),
             (
                 "Jaggy Density (%)",
                 row.box_metrics.jaggy_density,
                 row.nearest_metrics.jaggy_density,
+                row.kanso_metrics.jaggy_density,
             ),
             (
                 "Anti-Blur Index ABSI (%)",
                 row.box_metrics.anti_blur_index,
                 row.nearest_metrics.anti_blur_index,
+                row.kanso_metrics.anti_blur_index,
+            ),
+            (
+                "Palette Utilization (%)",
+                row.box_metrics.palette_utilization,
+                row.nearest_metrics.palette_utilization,
+                row.kanso_metrics.palette_utilization,
             ),
             (
                 "Median Runtime (ms)",
                 row.box_metrics.median_runtime_ms,
                 row.nearest_metrics.median_runtime_ms,
+                row.kanso_metrics.median_runtime_ms,
             ),
         ];
-        for (name, bv, nv) in metric_rows {
+        for (name, bv, nv, kv) in metric_rows {
             html.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
                 escape_html(name),
                 fmt2(bv),
-                fmt2(nv)
+                fmt2(nv),
+                fmt2(kv)
             ));
         }
         html.push_str("</table>\n");
@@ -193,7 +247,43 @@ pub fn write_report(out_dir: &Path, rows: &[BenchRow]) -> Result<(), String> {
              <figcaption>Nearest Neighbor</figcaption></figure>\n",
             png_data_uri(&row.nearest)
         ));
+        html.push_str(&format!(
+            "<figure><img class=\"pixelated checkerboard\" width=\"384\" src=\"{}\" alt=\"Kanso M2\">\
+             <figcaption><strong>Kanso M2</strong></figcaption></figure>\n",
+            png_data_uri(&row.kanso)
+        ));
         html.push_str("</div>\n");
+
+        // Debug layer row: flattened / edge map / importance map / palette.
+        if let Some(dbg) = &row.kanso_debug {
+            let flat_thumb = sample_nearest(&dbg.flattened_rgba, 256, 256);
+            let edge_thumb = sample_nearest(&gray_viz(&dbg.edge_map), 256, 256);
+            let imp_thumb = sample_nearest(&gray_viz(&dbg.importance_map), 256, 256);
+            html.push_str(
+                "<p class=\"meta\">Debug layers (Kanso M2):</p>\n<div class=\"triptych\">\n",
+            );
+            html.push_str(&format!(
+                "<figure><img class=\"pixelated checkerboard\" width=\"256\" src=\"{}\" alt=\"Flattened\">\
+                 <figcaption>Flattened (Stage 1)</figcaption></figure>\n",
+                png_data_uri(&flat_thumb)
+            ));
+            html.push_str(&format!(
+                "<figure><img class=\"pixelated\" width=\"256\" src=\"{}\" alt=\"Edge Map\">\
+                 <figcaption>Edge Map (Stage 2)</figcaption></figure>\n",
+                png_data_uri(&edge_thumb)
+            ));
+            html.push_str(&format!(
+                "<figure><img class=\"pixelated\" width=\"256\" src=\"{}\" alt=\"Importance Map\">\
+                 <figcaption>Importance Map (Stage 2)</figcaption></figure>\n",
+                png_data_uri(&imp_thumb)
+            ));
+            html.push_str(&format!(
+                "<figure><figcaption>Palette ({})</figcaption>{}</figure>\n",
+                row.kanso_palette.len(),
+                palette_swatches(&row.kanso_palette)
+            ));
+            html.push_str("</div>\n");
+        }
     }
 
     html.push_str("</body>\n</html>\n");

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use kanso_core::{Grid, Oklab, Srgb8, JND_OKLAB};
+use kanso_core::{Grid, LinearRgb, Oklab, Srgb8, JND_OKLAB};
 
 /// ABSI segment tolerance: a pixel counts as a blurred in-between color when
 /// its Oklab distance to the segment joining its two opposite neighbors is
@@ -28,7 +28,7 @@ const EDGE_JND: f32 = JND_OKLAB;
 /// 128 (50%) is the standard binary-alpha threshold used across the bench.
 const ALPHA_OPAQUE: u8 = 128;
 
-/// Aggregate of the six Convert-Bench metrics for one converter output.
+/// Aggregate of the Convert-Bench metrics for one converter output.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetricSet {
     pub silhouette_iou: f32,
@@ -37,6 +37,10 @@ pub struct MetricSet {
     pub jaggy_density: f32,
     pub anti_blur_index: f32,
     pub median_runtime_ms: f32,
+    /// Palette utilization (%): distinct opaque colours actually used,
+    /// as a percentage of the target palette size. Higher is better
+    /// (100% = every budgeted slot earned its keep).
+    pub palette_utilization: f32,
 }
 
 fn opaque(p: &Srgb8) -> bool {
@@ -118,6 +122,11 @@ fn dilate(mask: &Grid<bool>) -> Grid<bool> {
 /// guard against the old dilate-both definition, which effectively gave
 /// 2px tolerance). Higher is better (target >= 0.72). Dimension mismatch
 /// scores 0; two empty edge maps score a perfect 1.
+///
+/// Kept as the target-vs-target primitive (unit-tested; its matching
+/// logic is mirrored by [`silhouette_iou_calibrated`], which the bench
+/// itself uses).
+#[allow(dead_code)]
 pub fn silhouette_iou(reference: &Grid<Srgb8>, output: &Grid<Srgb8>) -> f32 {
     if reference.width != output.width || reference.height != output.height {
         return 0.0;
@@ -146,6 +155,136 @@ pub fn silhouette_iou(reference: &Grid<Srgb8>, output: &Grid<Srgb8>) -> f32 {
     } else {
         (ref_matched + out_matched) as f32 / (ref_total + out_total) as f32
     }
+}
+
+/// Calibrated Silhouette IoU (Milestone 2): the reference edges are
+/// extracted at **source resolution** first (Oklab ΔE > JND or alpha-class
+/// flip to any 4-neighbour, via [`edge_map`]), then **max-pooled** over
+/// each target cell's source block. Thin 1px–3px source lines therefore
+/// survive into the reference instead of being dropped by the old
+/// nearest-neighbour reference (which aliased them away and flattered
+/// every runner). The symmetric 1px-tolerant matching of
+/// [`silhouette_iou`] is unchanged; only the reference differs.
+pub fn silhouette_iou_calibrated(
+    source: &Grid<Srgb8>,
+    tw: u32,
+    th: u32,
+    output: &Grid<Srgb8>,
+) -> f32 {
+    if output.width != tw || output.height != th || tw == 0 || th == 0 {
+        return 0.0;
+    }
+    let src_edges = edge_map(source);
+    let mut ref_edges = Grid::new(tw, th, false).expect("grid dims validated");
+    let (sw, sh) = (source.width, source.height);
+    for oy in 0..th {
+        let y0 = (oy * sh / th).min(sh.saturating_sub(1));
+        let y1 = (((oy + 1) * sh / th).max(y0 + 1)).min(sh);
+        for ox in 0..tw {
+            let x0 = (ox * sw / tw).min(sw.saturating_sub(1));
+            let x1 = (((ox + 1) * sw / tw).max(x0 + 1)).min(sw);
+            let mut on = false;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    if src_edges.get(sx, sy).copied().unwrap_or(false) {
+                        on = true;
+                    }
+                }
+            }
+            let i = ref_edges.idx(ox, oy);
+            ref_edges.data[i] = on;
+        }
+    }
+    let eo = edge_map(output);
+    let dr = dilate(&ref_edges);
+    let do_ = dilate(&eo);
+    let (mut ref_total, mut out_total, mut ref_matched, mut out_matched) = (0u64, 0u64, 0u64, 0u64);
+    for i in 0..ref_edges.data.len() {
+        if ref_edges.data.get(i).copied().unwrap_or(false) {
+            ref_total += 1;
+            if do_.data.get(i).copied().unwrap_or(false) {
+                ref_matched += 1;
+            }
+        }
+        if eo.data.get(i).copied().unwrap_or(false) {
+            out_total += 1;
+            if dr.data.get(i).copied().unwrap_or(false) {
+                out_matched += 1;
+            }
+        }
+    }
+    if ref_total + out_total == 0 {
+        1.0
+    } else {
+        (ref_matched + out_matched) as f32 / (ref_total + out_total) as f32
+    }
+}
+
+/// Unbiased ΔE reference (Milestone 2): per target block, an
+/// **alpha-weighted linear-RGB area average** of the source — output
+/// alpha 255 when mean coverage ≥ 0.5, else 0 (fully transparent block →
+/// [`Srgb8::TRANSPARENT`]). Unlike the old nearest-neighbour reference,
+/// no runner shares this construction, so neither baseline gets a
+/// self-comparison advantage.
+pub fn area_average_reference(source: &Grid<Srgb8>, tw: u32, th: u32) -> Grid<Srgb8> {
+    let mut out = Grid::new(tw, th, Srgb8::TRANSPARENT).expect("grid dims validated");
+    if tw == 0 || th == 0 || source.width == 0 || source.height == 0 {
+        return out;
+    }
+    let (sw, sh) = (source.width, source.height);
+    for oy in 0..th {
+        let y0 = (oy * sh / th).min(sh.saturating_sub(1));
+        let y1 = (((oy + 1) * sh / th).max(y0 + 1)).min(sh);
+        for ox in 0..tw {
+            let x0 = (ox * sw / tw).min(sw.saturating_sub(1));
+            let x1 = (((ox + 1) * sw / tw).max(x0 + 1)).min(sw);
+            let (mut sr, mut sg, mut sb, mut saw) = (0f64, 0f64, 0f64, 0f64);
+            let mut n = 0usize;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    if let Some(p) = source.get(sx, sy) {
+                        let w = f64::from(p.a) / 255.0;
+                        let lin = p.to_linear();
+                        sr += f64::from(lin.r) * w;
+                        sg += f64::from(lin.g) * w;
+                        sb += f64::from(lin.b) * w;
+                        saw += w;
+                        n += 1;
+                    }
+                }
+            }
+            let i = out.idx(ox, oy);
+            if saw > 0.0 && n > 0 {
+                let coverage = saw / n as f64;
+                let alpha = if coverage >= 0.5 { 255 } else { 0 };
+                out.data[i] = LinearRgb {
+                    r: (sr / saw) as f32,
+                    g: (sg / saw) as f32,
+                    b: (sb / saw) as f32,
+                }
+                .to_srgb8(alpha);
+            }
+        }
+    }
+    out
+}
+
+/// Palette utilization (%): `100 × distinct opaque (a ≥ 128) RGB triples
+/// actually used / target_palette_size`. Zero target → 0.0.
+pub fn palette_utilization(output: &Grid<Srgb8>, target_palette_size: u32) -> f32 {
+    if target_palette_size == 0 {
+        return 0.0;
+    }
+    let mut seen: Vec<(u8, u8, u8)> = Vec::new();
+    for p in &output.data {
+        if p.a >= ALPHA_OPAQUE {
+            let t = (p.r, p.g, p.b);
+            if !seen.contains(&t) {
+                seen.push(t);
+            }
+        }
+    }
+    seen.len() as f32 * 100.0 / target_palette_size as f32
 }
 
 /// Importance map derived from the reference: `w = clamp(0.2 + 2.5 * c)`
@@ -304,39 +443,48 @@ pub fn stray_pixel_ratio(output: &Grid<Srgb8>, protection: Option<&Grid<bool>>) 
 
 /// Metric 4: Jaggy / double-pixel density (% of contour pixels).
 ///
-/// Definition (precise): a *contour* pixel has at least one in-bounds
-/// 4-neighbor of a different exact color. A contour pixel `p` is *flagged*
-/// when it is the singleton of some fully in-bounds 2x2 block in which the
-/// other three cells share one color different from `p` — the classic
-/// L-corner / double-pixel step on a diagonal contour. The metric is
-/// `100 * flagged / contour` (0 when there is no contour). Lower is better
-/// (target < 4%).
+/// Definition (exact exposed 1px L-elbow, Milestone 2 calibration): a
+/// *contour* pixel has at least one in-bounds 4-neighbor of a different
+/// exact color. A contour pixel `p` of color `C` is *flagged* (a
+/// redundant double-pixel) when there exists one of the four 2×2 blocks
+/// containing `p` such that: both orthogonal neighbors of `p` **inside**
+/// that block have color `C`, the diagonal neighbor inside the block has
+/// color `!= C`, AND both opposite orthogonal neighbors of `p`
+/// immediately **outside** the block (one along each axis) have color
+/// `!= C`. A pure 1px 45° diagonal never satisfies this (its in-block
+/// orthogonal neighbors are background), and a solid filled shape never
+/// does either (no in-block diagonal differs inside a filled region);
+/// only staircase elbows with a redundant corner pixel do. The metric is
+/// `100 * flagged / contour` (0 when there is no contour). Lower is
+/// better (target < 4%).
 pub fn jaggy_density(output: &Grid<Srgb8>) -> f32 {
     if output.width < 2 || output.height < 2 || output.data.is_empty() {
         return 0.0;
     }
     let (w, h) = (output.width, output.height);
-    let at = |x: u32, y: u32| output.get(x, y).copied();
+    let at = |x: i64, y: i64| -> Option<Srgb8> {
+        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+            return None;
+        }
+        output.get(x as u32, y as u32).copied()
+    };
 
     // Contour mask: any exact-different in-bounds 4-neighbor.
     let mut contour = Grid::new(w, h, false).expect("grid dims validated");
     for y in 0..h {
         for x in 0..w {
-            let Some(p) = at(x, y) else { continue };
+            let Some(p) = at(x as i64, y as i64) else {
+                continue;
+            };
             let is_c = [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)]
                 .iter()
                 .any(|(dx, dy)| {
-                    let nx = x as i64 + dx;
-                    let ny = y as i64 + dy;
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                        return false;
-                    }
-                    at(nx as u32, ny as u32).map(|q| q != p).unwrap_or(false)
+                    at(x as i64 + dx, y as i64 + dy)
+                        .map(|q| q != p)
+                        .unwrap_or(false)
                 });
-            {
-                let i = contour.idx(x, y);
-                contour.data[i] = is_c;
-            }
+            let i = contour.idx(x, y);
+            contour.data[i] = is_c;
         }
     }
     let contour_count = contour.data.iter().filter(|c| **c).count();
@@ -344,38 +492,46 @@ pub fn jaggy_density(output: &Grid<Srgb8>) -> f32 {
         return 0.0;
     }
 
-    // Flag singletons of 3+1 blocks.
-    let mut flagged = Grid::new(w, h, false).expect("grid dims validated");
-    for by in 0..h - 1 {
-        for bx in 0..w - 1 {
-            let cells = [(bx, by), (bx + 1, by), (bx, by + 1), (bx + 1, by + 1)];
-            let cols: Vec<Option<Srgb8>> = cells.iter().map(|(x, y)| at(*x, *y)).collect();
-            for i in 0..4 {
-                let Some(c) = cols[i] else { continue };
-                let others: Vec<Srgb8> =
-                    (0..4).filter(|k| *k != i).filter_map(|k| cols[k]).collect();
-                if others.len() == 3
-                    && others[0] == others[1]
-                    && others[1] == others[2]
-                    && others[0] != c
-                {
-                    let (x, y) = cells[i];
-                    {
-                        let i = flagged.idx(x, y);
-                        flagged.data[i] = true;
-                    }
+    // Flag exact exposed L-elbows. For pixel p=(x,y), each dx,dy in
+    // {(0,0),(-1,0),(0,-1),(-1,-1)} names the top-left corner of one 2x2
+    // block containing p. Inside that block: the orthogonal neighbors
+    // are p+(−dx_from_p...) — computed directly below from the block
+    // geometry: in-block orthogonal neighbors of p are (bx+1−px_rel...)
+    // Simpler formulation: let sx = sign from p toward the block interior
+    // horizontally (±1), sy likewise vertically. In-block orthogonal
+    // neighbors: (x+sx, y) and (x, y+sy); diagonal: (x+sx, y+sy).
+    // Opposite (outside-block) orthogonal neighbors: (x−sx, y), (x, y−sy).
+    let mut flagged_count = 0u64;
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let Some(c) = at(x, y) else { continue };
+            let ci = contour.idx(x as u32, y as u32);
+            if !contour.data[ci] {
+                continue;
+            }
+            let mut is_flagged = false;
+            for (sx, sy) in [(1i64, 1i64), (-1, 1), (1, -1), (-1, -1)] {
+                // All six inspected pixels must exist (block + outside pair).
+                let (Some(h_in), Some(v_in), Some(diag), Some(h_out), Some(v_out)) = (
+                    at(x + sx, y),
+                    at(x, y + sy),
+                    at(x + sx, y + sy),
+                    at(x - sx, y),
+                    at(x, y - sy),
+                ) else {
+                    continue;
+                };
+                if h_in == c && v_in == c && diag != c && h_out != c && v_out != c {
+                    is_flagged = true;
+                    break;
                 }
+            }
+            if is_flagged {
+                flagged_count += 1;
             }
         }
     }
-
-    let mut n_flag = 0u64;
-    for (cv, fv) in contour.data.iter().zip(flagged.data.iter()) {
-        if *cv && *fv {
-            n_flag += 1;
-        }
-    }
-    n_flag as f32 * 100.0 / contour_count as f32
+    flagged_count as f32 * 100.0 / contour_count as f32
 }
 
 /// True when Oklab point `p` lies on the interior of segment `a`-`b`: the
@@ -677,27 +833,138 @@ mod tests {
 
     #[test]
     fn jaggy_cases() {
-        // Single black pixel in a 4x4 white field: contour = the black pixel
-        // plus its 4 orthogonal white neighbors (5); only the black pixel is
-        // a 3+1 singleton -> 1/5 = 20%.
+        // Single black pixel in a 4x4 white field: under the exact
+        // L-elbow predicate this is NOT flagged — in every 2x2 block
+        // containing it, its in-block orthogonal neighbours are white
+        // (!= C), so no block matches. (The old 3+1 heuristic scored
+        // this 20%; the calibration intentionally changes that.)
         let mut g = Grid::new(4, 4, Srgb8::WHITE).expect("grid dims validated");
         {
             let i = g.idx(1, 1);
             g.data[i] = Srgb8::BLACK;
         }
-        assert!((jaggy_density(&g) - 20.0).abs() < 0.01);
+        assert_eq!(jaggy_density(&g), 0.0);
 
         // Straight vertical hard edge has no L-corners.
         let mut e = Grid::new(8, 8, Srgb8::WHITE).expect("grid dims validated");
         for y in 0..8 {
             for x in 0..4 {
-                {
-                    let i = e.idx(x, y);
-                    e.data[i] = Srgb8::BLACK;
-                }
+                let i = e.idx(x, y);
+                e.data[i] = Srgb8::BLACK;
             }
         }
         assert_eq!(jaggy_density(&e), 0.0);
+    }
+
+    #[test]
+    fn jaggy_pure_diagonal_scores_zero() {
+        // (a) Pure 1px 45-degree diagonal: pixel (k,k) black on white.
+        // For p=(k,k), C=black: in-block orthogonal neighbours are white
+        // in every direction (the line touches only at corners), so no
+        // L-elbow can form -> exactly 0%.
+        let mut g = Grid::new(16, 16, Srgb8::WHITE).expect("grid dims validated");
+        for k in 2..14u32 {
+            let i = g.idx(k, k);
+            g.data[i] = Srgb8::BLACK;
+        }
+        assert_eq!(jaggy_density(&g), 0.0, "pure diagonal must score 0%");
+    }
+
+    #[test]
+    fn jaggy_solid_rectangle_scores_zero() {
+        // (b) Solid filled rectangle: interior pixels are not contour;
+        // boundary pixels have same-colour neighbours on both in-block
+        // sides but the diagonal inside any block matches too (filled),
+        // so nothing is flagged.
+        let mut g = Grid::new(16, 16, Srgb8::WHITE).expect("grid dims validated");
+        for y in 4..12u32 {
+            for x in 4..12u32 {
+                let i = g.idx(x, y);
+                g.data[i] = Srgb8::BLACK;
+            }
+        }
+        assert_eq!(jaggy_density(&g), 0.0, "solid rectangle must score 0%");
+    }
+
+    #[test]
+    fn jaggy_staircase_elbows_score_positive() {
+        // (c) Staircase diagonal with redundant L-elbows: pairs of black
+        // pixels per row forming steps. The corner pixel of each step
+        // (e.g. (3,2) with black at (2,2),(3,2),(3,3)... ) matches the
+        // exposed-L predicate: in-block orthogonal neighbours black,
+        // diagonal white, outside neighbours white -> flagged > 0%.
+        let mut g = Grid::new(16, 16, Srgb8::WHITE).expect("grid dims validated");
+        for k in 0..5u32 {
+            let (x, y) = (2 + 2 * k, 2 + 2 * k);
+            for (dx, dy) in [(0u32, 0u32), (1, 0), (1, 1)] {
+                let i = g.idx(x + dx, y + dy);
+                g.data[i] = Srgb8::BLACK;
+            }
+        }
+        let d = jaggy_density(&g);
+        assert!(d > 0.0, "staircase elbows must score > 0%, got {d}");
+    }
+
+    #[test]
+    fn calibrated_iou_and_area_reference_cases() {
+        // 8x8 source, 1px black vertical line at x=4 on white, target 4x4.
+        // Source-res max-pooled reference keeps the line (nearest sampling
+        // to 4x4 would sample x= 1,3,5,7 — missing it entirely).
+        let mut src = Grid::new(8, 8, Srgb8::WHITE).expect("grid dims validated");
+        for y in 0..8 {
+            let i = src.idx(4, y);
+            src.data[i] = Srgb8::BLACK;
+        }
+        // Output that keeps the line at target x=2 must score > 0 against
+        // the calibrated reference...
+        let mut good = Grid::new(4, 4, Srgb8::WHITE).expect("grid dims validated");
+        for y in 0..4 {
+            let i = good.idx(2, y);
+            good.data[i] = Srgb8::BLACK;
+        }
+        let gi = silhouette_iou_calibrated(&src, 4, 4, &good);
+        assert!(gi > 0.5, "line-keeping output IoU {gi}");
+        // ...while a blank output scores 0 (reference edges unmatched).
+        let blank = Grid::new(4, 4, Srgb8::WHITE).expect("grid dims validated");
+        assert_eq!(silhouette_iou_calibrated(&src, 4, 4, &blank), 0.0);
+        // Identical-to-reference-area-average sanity: area reference of a
+        // solid image is that colour everywhere.
+        let solid = Grid::new(8, 8, Srgb8::rgb(200, 30, 30)).expect("grid dims validated");
+        let area = area_average_reference(&solid, 4, 4);
+        assert!(area.data.iter().all(|p| *p == Srgb8::rgb(200, 30, 30)));
+        // Transparent-heavy block: half red opaque + half transparent
+        // black -> coverage 0.5 -> opaque red (transparent RGB ignored).
+        let mut mix = Grid::new(4, 4, Srgb8::TRANSPARENT).expect("grid dims validated");
+        for y in 0..4 {
+            for x in 0..2 {
+                let i = mix.idx(x, y);
+                mix.data[i] = Srgb8::rgb(255, 0, 0);
+            }
+        }
+        let area2 = area_average_reference(&mix, 1, 1);
+        assert_eq!(area2.data[0].a, 255);
+        assert!(
+            area2.data[0].r > 200,
+            "transparent black bled: {:?}",
+            area2.data[0]
+        );
+    }
+
+    #[test]
+    fn palette_utilization_cases() {
+        let mut g = Grid::new(4, 4, Srgb8::WHITE).expect("grid dims validated");
+        // 4 distinct opaque colours + transparent pixels (not counted).
+        g.data[0] = Srgb8::BLACK;
+        g.data[1] = Srgb8::rgb(255, 0, 0);
+        g.data[2] = Srgb8::rgb(0, 255, 0);
+        g.data[3] = Srgb8::TRANSPARENT;
+        // used = black, red, green, white = 4 of 16 -> 25%.
+        assert!((palette_utilization(&g, 16) - 25.0).abs() < 1e-6);
+        assert_eq!(palette_utilization(&g, 0), 0.0);
+        assert_eq!(
+            palette_utilization(&Grid::new(2, 2, Srgb8::TRANSPARENT).expect("ok"), 4),
+            0.0
+        );
     }
 
     #[test]

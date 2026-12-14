@@ -216,6 +216,7 @@ name = "kanso-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "image",
  "kanso-core",
 ]
 
