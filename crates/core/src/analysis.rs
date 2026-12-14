@@ -60,9 +60,11 @@ pub struct AnalysisMaps {
     pub dog_response: Grid<f32>,
 }
 
-/// 1D Gaussian kernel for `sigma`, radius `ceil(3σ)` (99.7% of mass).
+/// 1D Gaussian kernel for `sigma`, radius `ceil(2.5σ)` (~98.8% of mass,
+/// renormalised). Truncation at 2.5σ vs 3σ is visually negligible (the
+/// dropped tails carry <1.2% of weight) and saves ~17% of taps.
 fn gaussian_kernel(sigma: f32) -> Vec<f32> {
-    let radius = (3.0 * sigma).ceil() as i64;
+    let radius = (2.5 * sigma).ceil() as i64;
     let mut k = Vec::with_capacity((2 * radius + 1) as usize);
     let mut sum = 0.0f32;
     for i in -radius..=radius {
@@ -76,64 +78,90 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     k
 }
 
+/// Reusable ping-pong scratch for [`blur_weighted`]: two full-size buffer
+/// pairs allocated once per `analyze()` call and recycled across all blur
+/// invocations (zero steady-state allocation in the hot path).
+pub struct BlurScratch {
+    a_v: Vec<f32>,
+    a_w: Vec<f32>,
+    b_v: Vec<f32>,
+    b_w: Vec<f32>,
+}
+
+impl BlurScratch {
+    pub fn new(n: usize) -> BlurScratch {
+        BlurScratch {
+            a_v: vec![0.0; n],
+            a_w: vec![0.0; n],
+            b_v: vec![0.0; n],
+            b_w: vec![0.0; n],
+        }
+    }
+}
+
 /// Separable Gaussian blur of `values` with normalised convolution by
 /// `weight` (alpha): computes `blur(values·weight)/blur(weight)`; pixels
 /// whose blurred weight is zero get `0.0`. Edge handling replicates the
-/// border row/column (clamp), which avoids dark rims on flat borders.
-/// Implemented with direct flat indexing (no per-tap bounds-checked
-/// `get`) — this is the pipeline's hottest loop.
-pub fn blur_weighted(values: &Grid<f32>, weight: &Grid<f32>, sigma: f32) -> Grid<f32> {
+/// border row/column (clamp). Horizontal pass is tap-major over rows;
+/// the vertical pass accumulates row-major
+/// (`for y { for k { for x { dst[y][x] += w·src[src_row][x] } } }`) so
+/// both inner loops stream contiguously and auto-vectorise.
+pub fn blur_weighted(
+    values: &Grid<f32>,
+    weight: &Grid<f32>,
+    sigma: f32,
+    scratch: &mut BlurScratch,
+) -> Grid<f32> {
     let kernel = gaussian_kernel(sigma);
     let radius = kernel.len() as i64 / 2;
     let (w, h) = (values.width as usize, values.height as usize);
+    let n = w * h;
     if w == 0 || h == 0 {
         return Grid::new(values.width, values.height, 0.0f32).expect("grid dims validated");
     }
-    // Pre-multiplied values, then two separable passes on (value, weight).
-    // Per-axis clamped tap-index tables turn the inner loop into pure
-    // FMA over precomputed indices (no per-tap clamp/branch).
-    let mut cur_v: Vec<f32> = values
-        .data
-        .iter()
-        .zip(weight.data.iter())
-        .map(|(v, wgt)| v * wgt)
-        .collect();
-    let mut cur_w: Vec<f32> = weight.data.clone();
-    for axis in 0..2 {
-        let (outer, inner) = if axis == 0 { (h, w) } else { (w, h) };
-        if inner == 0 {
-            break;
+    debug_assert_eq!(scratch.a_v.len(), n.max(scratch.a_v.len()).min(n.max(1)));
+    if scratch.a_v.len() < n {
+        *scratch = BlurScratch::new(n);
+    }
+    // Pre-multiplied values into ping buffer A.
+    for i in 0..n {
+        scratch.a_v[i] = values.data[i] * weight.data[i];
+        scratch.a_w[i] = weight.data[i];
+    }
+    // Horizontal pass (tap-major per row): A → B.
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let (mut sv, mut sw) = (0.0f32, 0.0f32);
+            for (ki, kv) in kernel.iter().enumerate() {
+                let sx = (x as i64 + ki as i64 - radius).clamp(0, w as i64 - 1) as usize;
+                sv += kv * scratch.a_v[row + sx];
+                sw += kv * scratch.a_w[row + sx];
+            }
+            scratch.b_v[row + x] = sv;
+            scratch.b_w[row + x] = sw;
         }
-        let mut taps: Vec<usize> = Vec::with_capacity(inner * kernel.len());
-        for i in 0..inner {
-            for ki in 0..kernel.len() {
-                taps.push((i as i64 + ki as i64 - radius).clamp(0, inner as i64 - 1) as usize);
+    }
+    // Vertical pass (row-major accumulate): B → A.
+    for i in 0..n {
+        scratch.a_v[i] = 0.0;
+        scratch.a_w[i] = 0.0;
+    }
+    for y in 0..h {
+        let dst = y * w;
+        for (ki, kv) in kernel.iter().enumerate() {
+            let sy = (y as i64 + ki as i64 - radius).clamp(0, h as i64 - 1) as usize;
+            let src = sy * w;
+            for x in 0..w {
+                scratch.a_v[dst + x] += kv * scratch.b_v[src + x];
+                scratch.a_w[dst + x] += kv * scratch.b_w[src + x];
             }
         }
-        let mut next_v = vec![0.0f32; w * h];
-        let mut next_w = vec![0.0f32; w * h];
-        for o in 0..outer {
-            for i in 0..inner {
-                let (mut sv, mut sw) = (0.0f32, 0.0f32);
-                let base = i * kernel.len();
-                for (ki, kv) in kernel.iter().enumerate() {
-                    let s = taps[base + ki];
-                    let idx = if axis == 0 { o * w + s } else { s * w + o };
-                    sv += kv * cur_v[idx];
-                    sw += kv * cur_w[idx];
-                }
-                let dst = if axis == 0 { o * w + i } else { i * w + o };
-                next_v[dst] = sv;
-                next_w[dst] = sw;
-            }
-        }
-        cur_v = next_v;
-        cur_w = next_w;
     }
     let mut out = Grid::new(values.width, values.height, 0.0f32).expect("grid dims validated");
-    for i in 0..out.data.len() {
-        out.data[i] = if cur_w[i] > 0.0 {
-            cur_v[i] / cur_w[i]
+    for i in 0..n {
+        out.data[i] = if scratch.a_w[i] > 0.0 {
+            scratch.a_v[i] / scratch.a_w[i]
         } else {
             0.0
         };
@@ -166,8 +194,9 @@ pub fn analyze(lab: &Grid<Oklab>, alpha: &Grid<f32>, stride: f32) -> AnalysisMap
         data: lab.data.iter().map(|p| p.l).collect(),
     };
     let sigma = xdog_sigma(stride);
-    let g_narrow = blur_weighted(&l_grid, alpha, sigma);
-    let g_wide = blur_weighted(&l_grid, alpha, sigma * XDOG_K);
+    let mut scratch = BlurScratch::new(w as usize * h as usize);
+    let g_narrow = blur_weighted(&l_grid, alpha, sigma, &mut scratch);
+    let g_wide = blur_weighted(&l_grid, alpha, sigma * XDOG_K, &mut scratch);
     let mut edge = Grid::new(w, h, 0.0f32).expect("grid dims validated");
     let mut polarity = Grid::new(w, h, 0.0f32).expect("grid dims validated");
     let mut dog_response = Grid::new(w, h, 0.0f32).expect("grid dims validated");
@@ -180,7 +209,7 @@ pub fn analyze(lab: &Grid<Oklab>, alpha: &Grid<f32>, stride: f32) -> AnalysisMap
             .clamp(-1.0, 1.0);
         dog_response.data[i] = (1.0 + XDOG_P) * d.abs();
     }
-    let importance = importance_map(lab, alpha, &edge, stride);
+    let importance = importance_map(lab, alpha, &edge, stride, &mut scratch);
     AnalysisMaps {
         edge_map: edge,
         polarity_map: polarity,
@@ -198,6 +227,7 @@ fn importance_map(
     alpha: &Grid<f32>,
     edge: &Grid<f32>,
     stride: f32,
+    scratch: &mut BlurScratch,
 ) -> Grid<f32> {
     let (w, h) = (lab.width, lab.height);
     if w == 0 || h == 0 {
@@ -261,7 +291,7 @@ fn importance_map(
             raw.data[i] = (0.55 * lc + 0.25 * cc + 0.20 * ed) * (0.85 + 0.30 * centre);
         }
     }
-    let smoothed = blur_weighted(&raw, alpha, (0.25 * stride).clamp(0.7, 3.0));
+    let smoothed = blur_weighted(&raw, alpha, (0.25 * stride).clamp(0.7, 2.0), scratch);
     saturating_remap(&smoothed)
 }
 

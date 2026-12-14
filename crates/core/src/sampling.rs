@@ -50,6 +50,14 @@ const SECONDARY_FRACTION: f32 = 0.15;
 const POLARITY_WEIGHT: f32 = 1.0;
 /// Candidate subsample cap for medoid evaluation (deterministic stride).
 const MAX_CANDIDATES: usize = 36;
+/// Support (patch pixel) subsample cap for very large patches (stride
+/// at least 12 → 144+ px): the medoid score is a weighted *average*, so
+/// a deterministic stride subsample of the support changes it
+/// negligibly while bounding cost per cell (1024² profiling, M3).
+const MAX_SUPPORT: usize = 144;
+/// Total medoid distance-evaluation budget across the grid
+/// (≈20M evals ≈ 20–40 ms); per-cell support caps derive from it.
+const MEDOID_EVAL_BUDGET: usize = 20_000_000;
 /// Line-vs-step discriminator: if *both* pool extremes (darkest and
 /// brightest) each cover more than this fraction of the patch's opaque
 /// pixels (within ΔE 0.05 ≈ 2.5 JND of the respective extreme colour),
@@ -62,16 +70,41 @@ const MAX_CANDIDATES: usize = 36;
 /// when it crosses the patch centre) and genuine steps.
 const EXTREME_REGION_FRACTION: f32 = 0.20;
 
-/// Per-cell seeding output (target resolution).
+/// Per-cell seeding output (target resolution). The `edge`/`polarity`/
+/// `importance` fields are the Stage 2 maps accumulated over the cell's
+/// opaque patch pixels (Milestone 3): Stage 5's energy barriers and
+/// Stage 6's protection mask read them directly, so stages 0–4 pay no
+/// second target-grid pass.
 #[derive(Clone, Debug)]
 pub struct SeedCell {
     /// Primary seed colour (an actual patch pixel), if any opaque pixel
     /// exists in the patch.
     pub seed: Option<Oklab>,
-    /// Secondary cluster colour for Stage 5 (M3), when bimodal.
+    /// Secondary cluster colour for Stage 5, when bimodal.
     pub secondary: Option<Oklab>,
     /// Mean alpha coverage of the patch in `[0.0, 1.0]`.
     pub alpha: f32,
+    /// Maximum XDoG edge strength over the patch, `[0.0, 1.0]`.
+    pub edge: f32,
+    /// DoG-response-weighted mean polarity over opaque patch pixels,
+    /// `[-1.0, 1.0]` (negative = dark contour feature dominates).
+    pub polarity: f32,
+    /// Mean Stage 2 importance over opaque patch pixels, `[0.2, 1.0]`.
+    pub importance: f32,
+}
+
+impl SeedCell {
+    /// Zeroed cell (transparent placeholder, no seed).
+    pub fn empty() -> SeedCell {
+        SeedCell {
+            seed: None,
+            secondary: None,
+            alpha: 0.0,
+            edge: 0.0,
+            polarity: 0.0,
+            importance: 0.0,
+        }
+    }
 }
 
 /// Resolve the target grid dimensions from config + working size.
@@ -133,6 +166,17 @@ where
     }
 }
 
+/// Deterministically stride-subsample a support array to at most
+/// `max_n` entries (scan order preserved).
+fn subsample_support(support: &[(Oklab, f32)], max_n: usize) -> Vec<(Oklab, f32)> {
+    if support.len() <= max_n {
+        return support.to_vec();
+    }
+    let mut out: Vec<(Oklab, f32)> = Vec::with_capacity(max_n);
+    subsample(support, max_n, &mut out);
+    out
+}
+
 /// Stage 3 proper. `stride` is `max(work_w/tw, work_h/th)` (≥1).
 /// `dog_response` is the raw XDoG magnitude used for polarity voting.
 /// Argument count mirrors the pipeline's working buffers; bundling them
@@ -144,22 +188,24 @@ pub fn seed_cells(
     edge: &Grid<f32>,
     polarity: &Grid<f32>,
     dog_response: &Grid<f32>,
+    importance: &Grid<f32>,
     tw: u32,
     th: u32,
     stride: f32,
     config: &PipelineConfig,
 ) -> Result<Grid<SeedCell>, KansoError> {
     let (ww, wh) = (lab.width, lab.height);
-    let mut out = Grid::new(
-        tw,
-        th,
-        SeedCell {
-            seed: None,
-            secondary: None,
-            alpha: 0.0,
-        },
-    )?;
+    let mut out = Grid::new(tw, th, SeedCell::empty())?;
     let ring = ((0.35 * stride).round() as i64).max(1);
+    // Support-eval budget: total candidate×support distance evaluations
+    // across the whole grid stays near MEDOID_EVAL_BUDGET (the medoid
+    // score is a weighted average; subsampling support to ~36 perturbs
+    // it negligibly while bounding the 128²-target cost, which otherwise
+    // dominates at 1024² working resolution).
+    let cells = (tw as usize).saturating_mul(th as usize).max(1);
+    let support_cap = (MEDOID_EVAL_BUDGET / (cells * MAX_CANDIDATES))
+        .clamp(36, MAX_SUPPORT)
+        .max(1);
     for cy in 0..th {
         for cx in 0..tw {
             let (x0, x1, y0, y1) = patch_bounds(cx, cy, tw, th, ww, wh);
@@ -169,11 +215,13 @@ pub fn seed_cells(
                 edge,
                 polarity,
                 dog_response,
+                importance,
                 x0,
                 x1,
                 y0,
                 y1,
                 ring,
+                support_cap,
                 config,
             );
             let oi = out.idx(cx, cy);
@@ -190,11 +238,13 @@ fn seed_one(
     edge: &Grid<f32>,
     polarity: &Grid<f32>,
     dog_response: &Grid<f32>,
+    importance: &Grid<f32>,
     x0: u32,
     x1: u32,
     y0: u32,
     y1: u32,
     ring: i64,
+    support_cap: usize,
     config: &PipelineConfig,
 ) -> SeedCell {
     // Patch pixel scan (row-major). Empty patches (upscale targets) have
@@ -207,6 +257,10 @@ fn seed_one(
     let mut n = 0usize;
     let mut max_edge = 0.0f32;
     let mut edge_opaque = 0usize;
+    // Cell-map accumulators (opaque pixels only): DoG-weighted polarity
+    // vote (same weighting as the pool vote below, so sign agrees) and
+    // mean importance.
+    let (mut pol_num, mut pol_den, mut imp_sum) = (0.0f32, 0.0f32, 0.0f32);
     for y in y0..y1 {
         for x in x0..x1 {
             let a = a_at(x, y);
@@ -219,15 +273,32 @@ fn seed_one(
                 if e > config.edge_tau {
                     edge_opaque += 1;
                 }
+                let r = dog_response.get(x, y).copied().unwrap_or(0.0);
+                pol_num += polarity.get(x, y).copied().unwrap_or(0.0) * r;
+                pol_den += r;
+                imp_sum += importance.get(x, y).copied().unwrap_or(0.5);
             }
         }
     }
     let mean_alpha = if n > 0 { alpha_sum / n as f32 } else { 0.0 };
+    let cell_polarity = if pol_den > 0.0 {
+        (pol_num / pol_den).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let cell_importance = if opaque.is_empty() {
+        0.2
+    } else {
+        imp_sum / opaque.len() as f32
+    };
     if opaque.is_empty() {
         return SeedCell {
             seed: None,
             secondary: None,
             alpha: mean_alpha,
+            edge: max_edge,
+            polarity: cell_polarity,
+            importance: cell_importance,
         };
     }
     let coverage = edge_opaque as f32 / opaque.len() as f32;
@@ -321,13 +392,14 @@ fn seed_one(
         // Precompute support (colour, edge-weight) once — weights are
         // candidate-independent, so the candidate loop below is pure
         // arithmetic over fetched colours (the medoid hot loop).
-        let support: Vec<(Oklab, f32)> = opaque
+        let support_raw: Vec<(Oklab, f32)> = opaque
             .iter()
             .filter_map(|&(x, y)| {
                 lab.get(x, y)
                     .map(|c| (*c, 0.25 + edge.get(x, y).copied().unwrap_or(0.0)))
             })
             .collect();
+        let support = subsample_support(&support_raw, support_cap);
         let mut pool_colours: Vec<Oklab> = Vec::new();
         for &(x, y) in &pool {
             if let Some(c) = lab.get(x, y) {
@@ -344,7 +416,7 @@ fn seed_one(
         // Spatial centre-weighted medoid over opaque patch pixels.
         let sigma = 0.5 * ((x1 - x0).max(y1 - y0)) as f32;
         let (ccx, ccy) = ((x0 + x1 - 1) as f32 * 0.5, (y0 + y1 - 1) as f32 * 0.5);
-        let support: Vec<(Oklab, f32)> = opaque
+        let support_raw: Vec<(Oklab, f32)> = opaque
             .iter()
             .filter_map(|&(x, y)| {
                 lab.get(x, y).map(|c| {
@@ -354,6 +426,7 @@ fn seed_one(
                 })
             })
             .collect();
+        let support = subsample_support(&support_raw, support_cap);
         let colours: Vec<Oklab> = support.iter().map(|(c, _)| *c).collect();
         let mut cand_colours: Vec<Oklab> = Vec::new();
         subsample(&colours, MAX_CANDIDATES, &mut cand_colours);
@@ -396,6 +469,9 @@ fn seed_one(
         seed,
         secondary,
         alpha: mean_alpha,
+        edge: max_edge,
+        polarity: cell_polarity,
+        importance: cell_importance,
     }
 }
 
@@ -486,6 +562,7 @@ mod tests {
             &maps.edge_map,
             &maps.polarity_map,
             &maps.dog_response,
+            &maps.importance_map,
             tw,
             th,
             8.0,

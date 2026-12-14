@@ -12,3 +12,4 @@ path = "src/main.rs"
 kanso-core = { path = "../core" }
 clap.workspace = true
 image.workspace = true
+rayon.workspace = true

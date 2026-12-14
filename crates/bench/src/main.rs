@@ -85,9 +85,12 @@ fn run() -> Result<(), String> {
         let box_out = baselines::naive_box_blur(&src, tw, th, pal);
         let near_out = baselines::nearest_neighbor(&src, tw, th, pal);
 
-        // Kanso M2 runner: SpriteSheet profile for alpha fixtures,
+        // Kanso runners: SpriteSheet profile for alpha fixtures,
         // PhotoAbstract otherwise; manifest palette size so all runners
         // compete at equal colour budget; debug on for the report row.
+        // `kanso_pre_cleanup` (runner 2) is the Stage-4 output
+        // (debug.pre_refine_rgba) from this same run — Stages 1–4 only;
+        // `kanso_m3` (runner 3) is the full Stage 0–6 result.
         let profile = if entry.category == "synthetic-alpha" {
             kanso_core::Profile::SpriteSheet
         } else {
@@ -100,9 +103,13 @@ fn run() -> Result<(), String> {
         kanso_cfg.debug = true;
         let kanso_result =
             kanso_core::convert(&src, &kanso_cfg, &kanso_core::ExternalMaps::default())
-                .map_err(|e| format!("kanso_m2 failed on {}: {e}", entry.id))?;
+                .map_err(|e| format!("kanso_m3 failed on {}: {e}", entry.id))?;
         let kanso_out = kanso_result.pixels.clone();
         let kanso_debug = kanso_result.debug.clone();
+        let pre_cleanup_out = kanso_debug
+            .as_ref()
+            .map(|d| d.pre_refine_rgba.clone())
+            .unwrap_or_else(|| kanso_out.clone());
 
         let box_runtime = metrics::median_runtime_ms(|| {
             std::hint::black_box(baselines::naive_box_blur(&src, tw, th, pal));
@@ -162,17 +169,32 @@ fn run() -> Result<(), String> {
                 median_runtime_ms: kanso_runtime,
                 palette_utilization: metrics::palette_utilization(&kanso_out, pal),
             },
+            pre_cleanup_metrics: metrics::MetricSet {
+                silhouette_iou: metrics::silhouette_iou_calibrated(&src, tw, th, &pre_cleanup_out),
+                weighted_delta_e: metrics::importance_weighted_delta_e(
+                    &reference,
+                    &pre_cleanup_out,
+                    &importance,
+                ),
+                stray_pixel_ratio: metrics::stray_pixel_ratio(&pre_cleanup_out, None),
+                jaggy_density: metrics::jaggy_density(&pre_cleanup_out),
+                anti_blur_index: metrics::anti_blur_sharpness_index(&pre_cleanup_out),
+                median_runtime_ms: 0.0, // not timed separately (same convert run)
+                palette_utilization: metrics::palette_utilization(&pre_cleanup_out, pal),
+            },
             entry: entry.clone(),
             original: src,
             box_blur: box_out,
             nearest: near_out,
             kanso: kanso_out,
+            pre_cleanup: pre_cleanup_out,
             kanso_palette: kanso_result.palette,
             kanso_debug,
         });
     }
 
     print_summary(&rows);
+    print_1024_runtime_check(&args.fixtures_dir)?;
     report::write_report(&args.out, &rows)?;
     println!(
         "Report written to {}",
@@ -181,11 +203,13 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Which runner's metrics to read: 0 = box-blur, 1 = nearest, 2 = kanso_m2.
+/// Which runner's metrics to read:
+/// 0 = box-blur, 1 = nearest, 2 = kanso_pre_cleanup, 3 = kanso_m3.
 fn metrics_of(row: &report::BenchRow, runner: usize) -> &metrics::MetricSet {
     match runner {
         0 => &row.box_metrics,
         1 => &row.nearest_metrics,
+        2 => &row.pre_cleanup_metrics,
         _ => &row.kanso_metrics,
     }
 }
@@ -215,16 +239,20 @@ fn median_runtime(rows: &[report::BenchRow], runner: usize) -> f32 {
 fn print_summary(rows: &[report::BenchRow]) {
     // Targets are ARCHITECTURE.md section 4 goals; the first six metrics
     // are means across fixtures, runtime is the median of per-fixture medians.
+    // Runner 2 (kanso_pre_cleanup) shares runner 3's convert run, so its
+    // runtime cell shows the kanso_m3 value (marked via footnote text).
     let b = |f: fn(&metrics::MetricSet) -> f32| mean_of(rows, f, 0);
     let n = |f: fn(&metrics::MetricSet) -> f32| mean_of(rows, f, 1);
-    let k = |f: fn(&metrics::MetricSet) -> f32| mean_of(rows, f, 2);
-    let table: [(&str, &str, &str, f32, f32, f32); 7] = [
+    let p = |f: fn(&metrics::MetricSet) -> f32| mean_of(rows, f, 2);
+    let k = |f: fn(&metrics::MetricSet) -> f32| mean_of(rows, f, 3);
+    let table: [(&str, &str, &str, f32, f32, f32, f32); 7] = [
         (
             "Silhouette IoU",
             "higher",
             ">= 0.72",
             b(|m| m.silhouette_iou),
             n(|m| m.silhouette_iou),
+            p(|m| m.silhouette_iou),
             k(|m| m.silhouette_iou),
         ),
         (
@@ -233,6 +261,7 @@ fn print_summary(rows: &[report::BenchRow]) {
             "< 0.085",
             b(|m| m.weighted_delta_e),
             n(|m| m.weighted_delta_e),
+            p(|m| m.weighted_delta_e),
             k(|m| m.weighted_delta_e),
         ),
         (
@@ -241,6 +270,7 @@ fn print_summary(rows: &[report::BenchRow]) {
             "< 1.5%",
             b(|m| m.stray_pixel_ratio),
             n(|m| m.stray_pixel_ratio),
+            p(|m| m.stray_pixel_ratio),
             k(|m| m.stray_pixel_ratio),
         ),
         (
@@ -249,6 +279,7 @@ fn print_summary(rows: &[report::BenchRow]) {
             "< 4%",
             b(|m| m.jaggy_density),
             n(|m| m.jaggy_density),
+            p(|m| m.jaggy_density),
             k(|m| m.jaggy_density),
         ),
         (
@@ -257,6 +288,7 @@ fn print_summary(rows: &[report::BenchRow]) {
             "< 2%",
             b(|m| m.anti_blur_index),
             n(|m| m.anti_blur_index),
+            p(|m| m.anti_blur_index),
             k(|m| m.anti_blur_index),
         ),
         (
@@ -265,6 +297,7 @@ fn print_summary(rows: &[report::BenchRow]) {
             "info",
             b(|m| m.palette_utilization),
             n(|m| m.palette_utilization),
+            p(|m| m.palette_utilization),
             k(|m| m.palette_utilization),
         ),
         (
@@ -274,25 +307,30 @@ fn print_summary(rows: &[report::BenchRow]) {
             median_runtime(rows, 0),
             median_runtime(rows, 1),
             median_runtime(rows, 2),
+            median_runtime(rows, 3),
         ),
     ];
 
-    println!("| Metric | Better | Target | naive_box_blur | nearest_neighbor | kanso_m2 |");
-    println!("|---|---|---|---|---|---|");
-    for (name, better, target, bv, nv, kv) in table {
-        println!("| {name} | {better} | {target} | {bv:.3} | {nv:.3} | {kv:.3} |");
+    println!(
+        "| Metric | Better | Target | naive_box_blur | nearest_neighbor | kanso_pre_cleanup | kanso_m3 |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    for (name, better, target, bv, nv, pv, kv) in table {
+        println!("| {name} | {better} | {target} | {bv:.3} | {nv:.3} | {pv:.3} | {kv:.3} |");
     }
+    println!("(kanso_pre_cleanup runtime shows 0: it shares the kanso_m3 convert run.)");
 
     // Per-fixture breakdown so regressions can be localized per image.
     println!();
-    println!("Per-fixture breakdown (kanso_m2 vs baselines):");
+    println!("Per-fixture breakdown (kanso runners vs baselines):");
     println!("| Fixture | Runner | IoU | DeltaE | Stray% | Jaggy% | ABSI% | Util% | ms |");
     println!("|---|---|---|---|---|---|---|---|---|");
     for row in rows {
         for (label, runner) in [
             ("naive_box_blur", 0usize),
             ("nearest_neighbor", 1),
-            ("kanso_m2", 2),
+            ("kanso_pre_cleanup", 2),
+            ("kanso_m3", 3),
         ] {
             let m = metrics_of(row, runner);
             println!(
@@ -309,4 +347,37 @@ fn print_summary(rows: &[report::BenchRow]) {
             );
         }
     }
+}
+
+/// 1024×1024 runtime check (ARCHITECTURE.md metric 6: 1024px input →
+/// 64×64 and 128×128, single-threaded, target < 120 ms). Uses the first
+/// fixture upscaled 2× in memory (deterministic; no new fixture files)
+/// and the full M3 pipeline with debug off.
+fn print_1024_runtime_check(fixtures_dir: &std::path::Path) -> Result<(), String> {
+    let entries = fixtures::ensure_fixtures(fixtures_dir)?;
+    let Some(first) = entries.first() else {
+        println!("1024 runtime check skipped (no fixtures)");
+        return Ok(());
+    };
+    let src = fixtures::load_grid(&fixtures_dir.join(&first.file))?;
+    let big = baselines::sample_nearest(&src, 1024, 1024);
+    println!();
+    println!(
+        "1024x1024 runtime check ({} upscaled, PhotoAbstract, debug off):",
+        first.id
+    );
+    println!("| Target | Median Runtime (ms) | Target |");
+    println!("|---|---|---|");
+    for target in [64u32, 128] {
+        let mut cfg = kanso_core::PipelineConfig::from_profile(kanso_core::Profile::PhotoAbstract);
+        cfg.target_width = Some(target);
+        cfg.target_height = Some(target);
+        cfg.palette_size = 32;
+        let maps = kanso_core::ExternalMaps::default();
+        let ms = metrics::median_runtime_ms(|| {
+            std::hint::black_box(kanso_core::convert(&big, &cfg, &maps).expect("1024 convert"));
+        });
+        println!("| {target}x{target} | {ms:.1} | < 120 ms |");
+    }
+    Ok(())
 }

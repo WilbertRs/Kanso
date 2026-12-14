@@ -489,16 +489,7 @@ mod tests {
     }
 
     fn empty_seeds(w: u32, h: u32) -> Grid<SeedCell> {
-        Grid::new(
-            w,
-            h,
-            SeedCell {
-                seed: None,
-                secondary: None,
-                alpha: 0.0,
-            },
-        )
-        .expect("grid")
+        Grid::new(w, h, SeedCell::empty()).expect("grid")
     }
 
     fn run_wu(img: &Grid<Srgb8>, palette_size: u32) -> Vec<Srgb8> {
@@ -608,8 +599,8 @@ mod tests {
     fn map_seeds_snaps_and_applies_alpha_rules() {
         let cell = |seed: Srgb8, alpha: f32| SeedCell {
             seed: Some(Oklab::from_srgb8(&seed)),
-            secondary: None,
             alpha,
+            ..SeedCell::empty()
         };
         let seeds = Grid::from_vec(
             3,
@@ -618,9 +609,8 @@ mod tests {
                 cell(Srgb8::rgb(250, 10, 10), 1.0),
                 cell(Srgb8::rgb(250, 10, 10), 0.4),
                 SeedCell {
-                    seed: None,
-                    secondary: None,
                     alpha: 1.0,
+                    ..SeedCell::empty()
                 },
             ],
         )

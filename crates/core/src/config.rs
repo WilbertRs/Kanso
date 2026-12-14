@@ -69,6 +69,38 @@ pub enum PaletteMode {
     /// Snap to a caller-supplied palette (1..=256 colours, validated).
     Custom(Vec<Srgb8>),
 }
+
+/// Stage 6e dithering mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DitherMode {
+    /// No dithering (all presets except retro-console).
+    #[default]
+    None,
+    /// Edge-gated ordered Bayer 4×4 (only flat areas, never on contours).
+    EdgeGatedBayer4x4,
+}
+
+impl DitherMode {
+    /// Stable lowercase name (`none`, `bayer`).
+    pub fn as_str(&self) -> &str {
+        match self {
+            DitherMode::None => "none",
+            DitherMode::EdgeGatedBayer4x4 => "bayer",
+        }
+    }
+
+    /// Parse a dither name (`none`/`off`, `bayer`/`bayer4x4`); exact
+    /// match, anything else is an [`KansoError::InvalidConfig`].
+    pub fn parse(s: &str) -> Result<DitherMode, KansoError> {
+        match s {
+            "none" | "off" => Ok(DitherMode::None),
+            "bayer" | "bayer4x4" | "edge-gated-bayer4x4" => Ok(DitherMode::EdgeGatedBayer4x4),
+            other => Err(KansoError::InvalidConfig(format!(
+                "unknown dither mode \"{other}\" (expected none or bayer)"
+            ))),
+        }
+    }
+}
 /// parameter values each preset expands to.
 ///
 /// [`PipelineConfig::from_profile`]: PipelineConfig::from_profile
@@ -134,8 +166,18 @@ pub struct PipelineConfig {
     /// Emit `DebugArtifacts` stage buffers when true (small overhead);
     /// `false` skips them entirely.
     pub debug: bool,
-    /// Enable edge-gated Bayer dithering (Stage 6e).
-    pub dither: bool,
+    /// Edge-gated Bayer dithering mode (Stage 6e).
+    pub dither: DitherMode,
+    /// Dither strength in `0.0..=1.0` (scales the Bayer threshold;
+    /// 1.0 = full ordered mix between the two nearest palette colours).
+    pub dither_strength: f32,
+    /// Stage 5 smoothness weight (neighbour-disagreement penalty in
+    /// squared-Oklab units; finite, `>= 0`, default 0.02).
+    pub w_smooth: f32,
+    /// Stage 5 contour-continuity weight (finite, `>= 0`, default 0.05).
+    pub w_contour: f32,
+    /// Enable 1px contour gap repair (Stage 6d).
+    pub repair_outline_gaps: bool,
     /// Binary alpha handling: threshold alpha instead of blending.
     pub alpha_strict: bool,
     /// Kuwahara flattening radius in Stage 1 (`0..=16`; 0/1 ≈ near-crisp).
@@ -178,23 +220,23 @@ impl Default for PipelineConfig {
 }
 
 impl PipelineConfig {
-    /// Expand a [`Profile`] into a full config. These values are the
-    /// ARCHITECTURE.md section-4 presets, fixed by the shared contract:
+    /// Expand a [`Profile`] into a full config. Preset values follow
+    /// ARCHITECTURE.md section 4, retuned in Milestone 3:
     ///
-    /// | profile | pal | kuw | imp | ref | dith | alpha | aj | sel | tau |
+    /// | profile | pal | kuw | imp | ref | dither | alpha | aj | sel | repair | mode |
     /// |---|---|---|---|---|---|---|---|---|---|---|
-    /// | photo-abstract | 32 | 3 | 3.5 | 3 | off | off | on | off | 0.035 |
-    /// | illustration-crisp | 24 | 1 | 3.0 | 3 | off | off | on | on | 0.035 |
-    /// | retro-console | 16 | 1 | 2.0 | 2 | on | off | on | off | 0.02 |
-    /// | sprite-sheet | 16 | 1 | 3.0 | 3 | off | on | on | on | 0.035 |
+    /// | photo-abstract | 32 | 3 | 3.5 | 3 | none | off | on | off | on | synth |
+    /// | illustration-crisp | 24 | 1 | 3.0 | 2 | none | off | on | on | on | synth |
+    /// | retro-console | 16 | 1 | 2.0 | 2 | bayer | off | on | off | off | pico8 |
+    /// | sprite-sheet | 16 | 1 | 3.0 | 2 | none | on | on | on | on | synth |
     ///
-    /// Rationale in brief: photo inputs need radius-3 flattening and the
-    /// strongest importance pull (`3.5`) so faces survive a 32-colour
-    /// palette; illustration already has flat fills so radius `1` keeps
-    /// line art untouched; retro combines the tightest merge tau with
-    /// Bayer dithering to fake gradients in 16 colours; sprites need
-    /// strict binary alpha and sel-out for readable silhouettes.
-    /// All presets leave target dimensions unset (`None`) and `debug` off.
+    /// Rationale in brief: photo inputs need radius-3 flattening, the
+    /// strongest importance pull (`3.5`), and 3 refinement sweeps;
+    /// illustration keeps radius-1 crispness with a lower edge tau
+    /// (stronger polarity response) and 2 sweeps; retro hard-snaps to
+    /// PICO-8 with edge-gated Bayer to fake gradients; sprites need
+    /// strict binary alpha, gap repair and sel-out. All presets leave
+    /// target dimensions unset (`None`) and `debug` off.
     pub fn from_profile(profile: Profile) -> Self {
         #[allow(clippy::type_complexity)]
         let (
@@ -205,12 +247,63 @@ impl PipelineConfig {
             dither,
             alpha_strict,
             sel_out,
+            repair_outline_gaps,
             palette_merge_tau,
+            palette_mode,
+            edge_tau,
         ) = match profile {
-            Profile::PhotoAbstract => (32, 3, 3.5, 3, false, false, false, 0.035),
-            Profile::IllustrationCrisp => (24, 1, 3.0, 3, false, false, true, 0.035),
-            Profile::RetroConsole => (16, 1, 2.0, 2, true, false, false, 0.02),
-            Profile::SpriteSheet => (16, 1, 3.0, 3, false, true, true, 0.035),
+            Profile::PhotoAbstract => (
+                32,
+                3,
+                3.5,
+                3,
+                DitherMode::None,
+                false,
+                false,
+                true,
+                0.035,
+                PaletteMode::Synthesized,
+                0.35,
+            ),
+            Profile::IllustrationCrisp => (
+                24,
+                1,
+                3.0,
+                2,
+                DitherMode::None,
+                false,
+                true,
+                true,
+                0.035,
+                PaletteMode::Synthesized,
+                0.25,
+            ),
+            Profile::RetroConsole => (
+                16,
+                1,
+                2.0,
+                2,
+                DitherMode::EdgeGatedBayer4x4,
+                false,
+                false,
+                false,
+                0.02,
+                PaletteMode::Preset(PalettePreset::Pico8),
+                0.35,
+            ),
+            Profile::SpriteSheet => (
+                16,
+                1,
+                3.0,
+                2,
+                DitherMode::None,
+                true,
+                true,
+                true,
+                0.035,
+                PaletteMode::Synthesized,
+                0.35,
+            ),
         };
         PipelineConfig {
             target_width: None,
@@ -219,6 +312,14 @@ impl PipelineConfig {
             profile,
             debug: false,
             dither,
+            dither_strength: if matches!(dither, DitherMode::EdgeGatedBayer4x4) {
+                0.8
+            } else {
+                1.0
+            },
+            w_smooth: 0.02,
+            w_contour: 0.05,
+            repair_outline_gaps,
             alpha_strict,
             kuwahara_radius,
             importance_weight,
@@ -226,16 +327,11 @@ impl PipelineConfig {
             refine_iterations,
             anti_jaggies: true,
             sel_out,
-            // Milestone 2 additions: shared pipeline defaults for every
-            // preset. 1024px working cap keeps 4K inputs affordable while
-            // leaving 512px fixtures untouched; edge taus sit well above
-            // XDoG background noise (~0.05) and below strong contours;
-            // hue shifting is an opt-in artistic step, off by default.
             max_working_long_edge: 1024,
-            edge_tau: 0.35,
+            edge_tau,
             strong_edge_tau: 0.60,
             hue_shift: false,
-            palette_mode: PaletteMode::Synthesized,
+            palette_mode,
         }
     }
 
@@ -302,6 +398,22 @@ impl PipelineConfig {
                 self.max_working_long_edge
             )));
         }
+        // Stage 5 energy weights: finite, >= 0 (NaN would poison every
+        // energy comparison and silently freeze refinement).
+        for (name, v) in [("w_smooth", self.w_smooth), ("w_contour", self.w_contour)] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(KansoError::InvalidConfig(format!(
+                    "{name} must be finite and >= 0.0, got {v}"
+                )));
+            }
+        }
+        // Dither strength is a 0..=1 interpolation factor.
+        if !self.dither_strength.is_finite() || !(0.0..=1.0).contains(&self.dither_strength) {
+            return Err(KansoError::InvalidConfig(format!(
+                "dither_strength must be finite and in 0.0..=1.0, got {}",
+                self.dither_strength
+            )));
+        }
         // Edge taus index the normalized [0,1] XDoG map; NaN would silently
         // disable both Stage 3 branches, so finiteness is explicit.
         for (name, v) in [
@@ -350,7 +462,8 @@ mod tests {
         assert_eq!(photo.kuwahara_radius, 3);
         assert_eq!(photo.importance_weight, 3.5);
         assert_eq!(photo.refine_iterations, 3);
-        assert!(!photo.dither);
+        assert_eq!(photo.dither, DitherMode::None);
+        assert!(photo.repair_outline_gaps);
         assert!(!photo.alpha_strict);
         assert!(photo.anti_jaggies);
         assert!(!photo.sel_out);
@@ -363,8 +476,9 @@ mod tests {
         assert_eq!(illo.palette_size, 24);
         assert_eq!(illo.kuwahara_radius, 1);
         assert_eq!(illo.importance_weight, 3.0);
-        assert_eq!(illo.refine_iterations, 3);
-        assert!(!illo.dither && !illo.alpha_strict);
+        assert_eq!(illo.refine_iterations, 2);
+        assert_eq!(illo.dither, DitherMode::None);
+        assert!(!illo.alpha_strict && illo.repair_outline_gaps);
         assert!(illo.anti_jaggies && illo.sel_out);
         assert_eq!(illo.palette_merge_tau, 0.035);
 
@@ -373,7 +487,17 @@ mod tests {
         assert_eq!(retro.kuwahara_radius, 1);
         assert_eq!(retro.importance_weight, 2.0);
         assert_eq!(retro.refine_iterations, 2);
-        assert!(retro.dither, "retro-console must dither");
+        assert_eq!(
+            retro.dither,
+            DitherMode::EdgeGatedBayer4x4,
+            "retro-console must dither"
+        );
+        assert_eq!(
+            retro.palette_mode,
+            PaletteMode::Preset(PalettePreset::Pico8)
+        );
+        assert_eq!(retro.dither_strength, 0.8);
+        assert!(!retro.repair_outline_gaps);
         assert!(!retro.alpha_strict && !retro.sel_out);
         assert!(retro.anti_jaggies);
         assert_eq!(retro.palette_merge_tau, 0.02);
@@ -382,8 +506,9 @@ mod tests {
         assert_eq!(sprite.palette_size, 16);
         assert_eq!(sprite.kuwahara_radius, 1);
         assert_eq!(sprite.importance_weight, 3.0);
-        assert_eq!(sprite.refine_iterations, 3);
-        assert!(!sprite.dither);
+        assert_eq!(sprite.refine_iterations, 2);
+        assert_eq!(sprite.dither, DitherMode::None);
+        assert!(sprite.repair_outline_gaps);
         assert!(sprite.alpha_strict, "sprite-sheet must be alpha-strict");
         assert!(sprite.anti_jaggies && sprite.sel_out);
         assert_eq!(sprite.palette_merge_tau, 0.035);
@@ -429,6 +554,11 @@ mod tests {
         reject(&|c| c.edge_tau = f32::NAN);
         reject(&|c| c.strong_edge_tau = f32::INFINITY);
         reject(&|c| c.palette_mode = PaletteMode::Custom(Vec::new()));
+        reject(&|c| c.w_smooth = -0.1);
+        reject(&|c| c.w_smooth = f32::NAN);
+        reject(&|c| c.w_contour = f32::INFINITY);
+        reject(&|c| c.dither_strength = 1.1);
+        reject(&|c| c.dither_strength = f32::NAN);
         reject(&|c| c.palette_mode = PaletteMode::Custom(vec![Srgb8::BLACK; 257]));
 
         // Boundary values that must be accepted.
@@ -495,11 +625,33 @@ mod tests {
         ] {
             let c = PipelineConfig::from_profile(p);
             assert_eq!(c.max_working_long_edge, 1024, "{p:?}");
-            assert_eq!(c.edge_tau, 0.35, "{p:?}");
             assert_eq!(c.strong_edge_tau, 0.60, "{p:?}");
             assert!(!c.hue_shift, "{p:?}");
-            assert_eq!(c.palette_mode, PaletteMode::Synthesized, "{p:?}");
+            assert_eq!(c.w_smooth, 0.02, "{p:?}");
+            assert_eq!(c.w_contour, 0.05, "{p:?}");
         }
+        // Per-profile deviations from the shared M2 defaults.
+        assert_eq!(
+            PipelineConfig::from_profile(Profile::IllustrationCrisp).edge_tau,
+            0.25
+        );
+        assert_eq!(
+            PipelineConfig::from_profile(Profile::PhotoAbstract).palette_mode,
+            PaletteMode::Synthesized
+        );
+    }
+
+    #[test]
+    fn dither_mode_parse_round_trip() {
+        assert_eq!(DitherMode::parse("none").unwrap(), DitherMode::None);
+        assert_eq!(DitherMode::parse("off").unwrap(), DitherMode::None);
+        assert_eq!(
+            DitherMode::parse("bayer").unwrap(),
+            DitherMode::EdgeGatedBayer4x4
+        );
+        assert_eq!(DitherMode::parse("bayer").unwrap().as_str(), "bayer");
+        assert!(DitherMode::parse("floyd-steinberg").is_err());
+        assert!(DitherMode::parse("").is_err());
     }
 
     #[test]

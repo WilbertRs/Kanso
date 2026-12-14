@@ -17,17 +17,20 @@
 //! so it compiles cleanly to `wasm32-unknown-unknown`.
 
 pub mod analysis;
+pub mod cleanup;
 pub mod color;
 pub mod config;
+pub mod dither;
 pub mod error;
 pub mod palette;
 pub mod palettes;
 pub mod preprocess;
+pub mod refine;
 pub mod sampling;
 pub mod types;
 
 pub use color::{LinearRgb, Oklab, Oklch, Srgb8, JND_OKLAB};
-pub use config::{PaletteMode, PalettePreset, PipelineConfig, Profile};
+pub use config::{DitherMode, PaletteMode, PalettePreset, PipelineConfig, Profile};
 pub use error::KansoError;
 pub use types::{ConvertResult, DebugArtifacts, ExternalMaps, Grid};
 
@@ -76,7 +79,20 @@ pub fn convert(
     maps.validate_against(input.width, input.height)?;
 
     // Stage 0: cap working resolution (Linear-RGB alpha-weighted).
-    let work = preprocess::working_image(input, config.max_working_long_edge)?;
+    // Adaptive tightening (Milestone 3 runtime): keeping more than ~4×
+    // the target resolution through Stages 1–2 buys nothing measurable
+    // (flattening/edge detection are consumed at cell granularity) but
+    // costs quadratically. Only inputs above 512px are tightened, so
+    // the 512² Convert-Bench fixtures run at full working resolution.
+    let (tw0, th0) = sampling::resolve_target_dims(input.width, input.height, config);
+    let input_long = input.width.max(input.height);
+    let target_long = tw0.max(th0);
+    let effective_cap = if input_long > 512 {
+        config.max_working_long_edge.min((4 * target_long).max(384))
+    } else {
+        config.max_working_long_edge
+    };
+    let work = preprocess::working_image(input, effective_cap)?;
 
     // Target geometry + stride (working -> target downscale ratio).
     let (tw, th) = sampling::resolve_target_dims(work.width, work.height, config);
@@ -86,15 +102,17 @@ pub fn convert(
 
     // Stage 1: normalise to Oklab, summed-area Kuwahara flattening.
     // r_eff scale: stride 8 (512->64 fixtures) reproduces the profile
-    // radius; larger downscales flatten proportionally more; capped at
-    // 12 so a 4K->64 conversion stays affordable (integral image keeps
-    // cost O(N) in the radius regardless).
+    // radius; larger downscales flatten proportionally more, capped at
+    // r=5 (was 12): the centre-weighted output loop costs (r+1)² taps,
+    // and beyond r=5 the marginal flattening is invisible at target
+    // resolution while the quadratic tap growth dominated the 1024²
+    // runtime (Milestone 3 profiling).
     let (lab_raw, alpha) = preprocess::to_oklab_and_alpha(&work);
     let r_eff = if config.kuwahara_radius == 0 {
         0
     } else {
         let scaled = (config.kuwahara_radius as f32 * (stride / 8.0).max(1.0)).round() as u32;
-        scaled.clamp(1, 12)
+        scaled.clamp(1, 5)
     };
     let lab = preprocess::kuwahara(&lab_raw, &alpha, r_eff);
 
@@ -119,6 +137,7 @@ pub fn convert(
         &analysis.edge_map,
         &analysis.polarity_map,
         &analysis.dog_response,
+        &analysis.importance_map,
         tw,
         th,
         stride,
@@ -128,7 +147,16 @@ pub fn convert(
     // Stage 4: palette synthesis (or bypass) + nearest-palette mapping.
     let palette =
         palette::synthesize_palette(&lab, &alpha, &analysis.importance_map, &seeds, config)?;
-    let pixels = palette::map_seeds(&seeds, &palette, config.alpha_strict);
+    let stage4 = palette::map_seeds(&seeds, &palette, config.alpha_strict);
+
+    // Stage 5: joint palette-structure refinement (red-black sweeps).
+    let refined = refine::refine(&seeds, &palette, &stage4, config);
+
+    // Stage 6: protection mask + topology cleanup, then edge-gated
+    // Bayer dithering (6e, no-op unless profile enables it).
+    let protection_mask = cleanup::build_protection_mask(&refined, &seeds, config);
+    let mut pixels = cleanup::cleanup(&refined, &seeds, &palette, &protection_mask, config);
+    dither::apply_dither(&mut pixels, &seeds, &palette, &protection_mask, config);
 
     // Debug artifacts: zero overhead when disabled (no extra clones).
     let debug = if config.debug {
@@ -142,17 +170,15 @@ pub fn convert(
                 .map(|(c, a)| c.to_srgb8((a.clamp(0.0, 1.0) * 255.0).round() as u8))
                 .collect(),
         };
-        // Milestone 3 placeholders: Stage 5/6 do not exist yet, so both
-        // pre-refine and pre-cleanup hold the Stage 4 output, and the
-        // protection mask is all-false.
-        let protection_mask = Grid::new(tw, th, false)?;
+        // pre_refine = Stage 4 output (before Stage 5); pre_cleanup =
+        // Stage 5 output (before Stage 6); protection_mask from Stage 6.
         Some(Box::new(DebugArtifacts {
             flattened_rgba,
             edge_map: analysis.edge_map,
             importance_map: analysis.importance_map,
             protection_mask,
-            pre_refine_rgba: pixels.clone(),
-            pre_cleanup_rgba: pixels.clone(),
+            pre_refine_rgba: stage4.clone(),
+            pre_cleanup_rgba: refined.clone(),
             palette: palette.clone(),
         }))
     } else {

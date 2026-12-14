@@ -1,17 +1,20 @@
 //! Native `kanso` CLI: deterministic image-to-pixel-art conversion.
 //!
-//! `kanso convert <input> -o <output>` runs the Stage 0–4 pure-math
-//! pipeline in `kanso-core`. Image IO (PNG via the `image` crate) lives
-//! only here — the core stays dependency-free and WASM-clean. Debug
-//! artifacts (`--debug-dir`) export the Stage 1/2/4 buffers as PNGs.
+//! `kanso convert <input> -o <output>` runs the full Stage 0–6 pipeline
+//! in `kanso-core` on one file; when `<input>` is a directory, every image
+//! in it is converted in parallel (rayon) into the output directory.
+//! Image IO (PNG via the `image` crate) lives only here — the core stays
+//! dependency-free and WASM-clean. `--debug-dir` exports stage PNGs.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use kanso_core::{
-    DebugArtifacts, ExternalMaps, Grid, PaletteMode, PalettePreset, PipelineConfig, Profile, Srgb8,
+    DebugArtifacts, DitherMode, ExternalMaps, Grid, PaletteMode, PalettePreset, PipelineConfig,
+    Profile, Srgb8,
 };
+use rayon::prelude::*;
 
 #[derive(Parser)]
 #[command(
@@ -26,11 +29,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Convert an image to pixel art (Stages 0–4).
+    /// Convert an image (or a directory of images, in parallel) to pixel art.
     Convert {
-        /// Input image path (PNG or any format supported by `image`).
+        /// Input image path, or a directory (batch mode: every `.png`
+        /// inside is converted into the output directory).
         input: PathBuf,
-        /// Output image path (PNG).
+        /// Output image path (file mode) or directory (batch mode).
         #[arg(short, long)]
         output: PathBuf,
         /// Target grid width in pixels (aspect-derived when only one
@@ -56,7 +60,17 @@ enum Command {
         /// for crisp viewing/sharing.
         #[arg(long, default_value_t = 1)]
         scale: u32,
-        /// Write stage debug PNGs into this directory (forces debug on).
+        /// Dither mode override: none | bayer (edge-gated Bayer 4x4).
+        #[arg(long)]
+        dither: Option<String>,
+        /// Force selective outlining on (overrides profile).
+        #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_sel_out")]
+        sel_out: bool,
+        /// Force selective outlining off (overrides profile).
+        #[arg(long = "no-sel-out", action = ArgAction::SetTrue)]
+        no_sel_out: bool,
+        /// Write stage debug PNGs into this directory (forces debug on;
+        /// in batch mode each file gets a `<stem>/` subdirectory).
         #[arg(long)]
         debug_dir: Option<PathBuf>,
         /// Emit debug artifacts (used with --debug-dir).
@@ -78,6 +92,9 @@ fn run() -> Result<(), String> {
             profile,
             palette,
             scale,
+            dither,
+            sel_out,
+            no_sel_out,
             debug_dir,
             debug,
         } => {
@@ -93,41 +110,134 @@ fn run() -> Result<(), String> {
                 config.palette_size = c;
             }
             config.palette_mode = parse_palette_mode(&palette)?;
+            if let Some(d) = &dither {
+                config.dither =
+                    DitherMode::parse(d).map_err(|e| format!("invalid --dither: {e}"))?;
+            }
+            if sel_out {
+                config.sel_out = true;
+            }
+            if no_sel_out {
+                config.sel_out = false;
+            }
             config.debug = debug || debug_dir.is_some();
 
             config
                 .validate()
                 .map_err(|e| format!("invalid configuration: {e}"))?;
 
-            let img = load_grid(&input)?;
-            let result = kanso_core::convert(&img, &config, &ExternalMaps::default())
-                .map_err(|e| format!("conversion failed: {e}"))?;
-
-            if let Some(dir) = &debug_dir {
-                let artifacts = result
-                    .debug
-                    .as_ref()
-                    .ok_or("internal: --debug-dir requires debug artifacts")?;
-                write_debug_dir(dir, artifacts)?;
-            }
-
-            let final_grid = if scale == 1 {
-                result.pixels.clone()
+            if input.is_dir() {
+                run_batch(&input, &output, &config, scale, debug_dir.as_deref())
             } else {
-                upscale_nearest(&result.pixels, scale)
-            };
-            save_grid(&output, &final_grid)?;
-            println!(
-                "wrote {} ({}x{} -> {}x{}, palette {})",
-                output.display(),
-                img.width,
-                img.height,
-                result.pixels.width,
-                result.pixels.height,
-                result.palette.len(),
-            );
-            Ok(())
+                convert_one(&input, &output, &config, scale, debug_dir.as_deref())
+            }
         }
+    }
+}
+
+/// Convert one image file, optionally exporting debug artifacts.
+/// Prints the one-line summary on success.
+fn convert_one(
+    input: &Path,
+    output: &Path,
+    config: &PipelineConfig,
+    scale: u32,
+    debug_dir: Option<&Path>,
+) -> Result<(), String> {
+    let img = load_grid(input)?;
+    let result = kanso_core::convert(&img, config, &ExternalMaps::default())
+        .map_err(|e| format!("conversion failed: {e}"))?;
+
+    if let Some(dir) = debug_dir {
+        let artifacts = result
+            .debug
+            .as_ref()
+            .ok_or("internal: --debug-dir requires debug artifacts")?;
+        write_debug_dir(dir, artifacts, &result.pixels)?;
+    }
+
+    let final_grid = if scale == 1 {
+        result.pixels.clone()
+    } else {
+        upscale_nearest(&result.pixels, scale)
+    };
+    save_grid(output, &final_grid)?;
+    println!(
+        "wrote {} ({}x{} -> {}x{}, palette {})",
+        output.display(),
+        img.width,
+        img.height,
+        result.pixels.width,
+        result.pixels.height,
+        result.palette.len(),
+    );
+    Ok(())
+}
+
+/// Batch mode: convert every `.png` in `input_dir` (sorted, parallel via
+/// rayon) into `output_dir/<stem>.png`. Failures are collected and
+/// reported after the run; exit is failure if any file failed.
+fn run_batch(
+    input_dir: &Path,
+    output_dir: &Path,
+    config: &PipelineConfig,
+    scale: u32,
+    debug_dir: Option<&Path>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("cannot create {}: {e}", output_dir.display()))?;
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let rd = std::fs::read_dir(input_dir)
+        .map_err(|e| format!("cannot read {}: {e}", input_dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", input_dir.display()))?;
+        let path = entry.path();
+        let is_png = path
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("png"))
+            .unwrap_or(false);
+        if is_png && path.is_file() {
+            entries.push(path);
+        }
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return Err(format!("no .png images found in {}", input_dir.display()));
+    }
+    let total = entries.len();
+    let results: Vec<(PathBuf, Result<(), String>)> = entries
+        .par_iter()
+        .map(|input| {
+            let stem = input
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".to_string());
+            let out_path = output_dir.join(format!("{stem}.png"));
+            let dbg = debug_dir.map(|d| d.join(&stem));
+            let r = convert_one(input, &out_path, config, scale, dbg.as_deref());
+            (input.clone(), r)
+        })
+        .collect();
+    let mut failures: Vec<String> = Vec::new();
+    for (input, r) in &results {
+        if let Err(e) = r {
+            failures.push(format!("{}: {e}", input.display()));
+        }
+    }
+    println!(
+        "batch: {}/{} succeeded -> {}",
+        total - failures.len(),
+        total,
+        output_dir.display()
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} file(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
     }
 }
 
@@ -241,9 +351,27 @@ fn gray_viz(map: &Grid<f32>) -> Grid<Srgb8> {
     }
 }
 
+/// Visualise a bool mask as opaque black/white.
+fn bool_viz(map: &Grid<bool>) -> Grid<Srgb8> {
+    Grid {
+        width: map.width,
+        height: map.height,
+        data: map
+            .data
+            .iter()
+            .map(|&v| if v { Srgb8::WHITE } else { Srgb8::BLACK })
+            .collect(),
+    }
+}
+
 /// Export debug stage PNGs: flattened, edge map, importance map,
-/// pre-refine output, and a palette swatch strip.
-fn write_debug_dir(dir: &Path, d: &DebugArtifacts) -> Result<(), String> {
+/// protection mask, pre-refine (Stage 4), pre-cleanup (Stage 5), final,
+/// and a palette swatch strip.
+fn write_debug_dir(
+    dir: &Path,
+    d: &DebugArtifacts,
+    final_pixels: &Grid<Srgb8>,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     save_grid(&dir.join("flattened.png"), &d.flattened_rgba)?;
     save_grid(&dir.join("edge_map.png"), &gray_viz(&d.edge_map))?;
@@ -251,7 +379,13 @@ fn write_debug_dir(dir: &Path, d: &DebugArtifacts) -> Result<(), String> {
         &dir.join("importance_map.png"),
         &gray_viz(&d.importance_map),
     )?;
+    save_grid(
+        &dir.join("protection_mask.png"),
+        &bool_viz(&d.protection_mask),
+    )?;
     save_grid(&dir.join("pre_refine.png"), &d.pre_refine_rgba)?;
+    save_grid(&dir.join("pre_cleanup.png"), &d.pre_cleanup_rgba)?;
+    save_grid(&dir.join("final.png"), final_pixels)?;
     // Palette strip: one 16px-wide cell per colour, 16px tall.
     if !d.palette.is_empty() {
         let strip_w = (d.palette.len() as u32 * 16).max(1);
@@ -305,6 +439,9 @@ mod tests {
             "pico-8",
             "--scale",
             "4",
+            "--dither",
+            "bayer",
+            "--sel-out",
             "--debug-dir",
             "dbg",
         ])
@@ -318,6 +455,9 @@ mod tests {
             profile,
             palette,
             scale,
+            dither,
+            sel_out,
+            no_sel_out: _,
             debug_dir,
             debug: _,
         } = cli.command;
@@ -329,6 +469,8 @@ mod tests {
         assert_eq!(profile, "sprite-sheet");
         assert_eq!(palette, "pico-8");
         assert_eq!(scale, 4);
+        assert_eq!(dither.as_deref(), Some("bayer"));
+        assert!(sel_out);
         assert_eq!(debug_dir, Some(PathBuf::from("dbg")));
 
         // Legacy alias spellings map to the same fields (one at a time —
