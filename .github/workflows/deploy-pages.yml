@@ -44,9 +44,10 @@ jobs:
           tool: wasm-pack
 
       # Must precede the npm build: src/wasm-pkg is gitignored, so a fresh
-      # checkout has no WASM package for Vite to bundle.
+      # checkout has no WASM package for Vite to bundle. (--out-dir is
+      # relative to the crate manifest dir, hence the ../../ prefix.)
       - name: Build WASM core
-        run: wasm-pack build crates/wasm --target web --release --out-dir apps/web/src/wasm-pkg
+        run: wasm-pack build crates/wasm --target web --release --out-dir ../../apps/web/src/wasm-pkg
 
       - name: Install Node
         uses: actions/setup-node@v4

@@ -35,7 +35,9 @@ jobs:
           tool: wasm-pack
 
       - name: Build WASM bundle
-        run: wasm-pack build crates/wasm --target web --release --out-dir apps/web/src/wasm-pkg
+        # wasm-pack resolves --out-dir relative to the crate manifest dir
+        # (crates/wasm), hence the ../../ prefix from the repo root.
+        run: wasm-pack build crates/wasm --target web --release --out-dir ../../apps/web/src/wasm-pkg
 
       - name: Install Node.js
         uses: actions/setup-node@v4
