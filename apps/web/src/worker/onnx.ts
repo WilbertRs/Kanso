@@ -4,14 +4,19 @@
 // COOP/COEP headers, so `SharedArrayBuffer` may be unavailable. We never
 // require it — when `crossOriginIsolated` is false we pin
 // `numThreads = 1` (SIMD is still on, which needs no extra headers).
-// Execution providers are attempted WebGPU-first with an automatic WASM
-// fallback, because quantized-op coverage on the WebGPU EP is the weakest
-// link (the WASM EP is verified against this exact model).
+// The WASM EP is the primary (verified against this exact model); WebGPU
+// is not attempted — its init shares ORT's one-shot `initWasm()` state, so
+// a WebGPU failure would poison the WASM fallback in the same worker.
 //
-// ORT is loaded via dynamic `import('onnxruntime-web')` so pure-math users
-// never download the ORT runtime chunk. Wasm binaries are served from
-// `public/ort/` (see ortAsset below), which works unchanged in dev,
-// production build, and subpath (GitHub Pages) deployments.
+// ORT is loaded via dynamic `import('onnxruntime-web/wasm')` — the extern-
+// wasm entry (`ort.wasm.min.mjs`) that honours `env.wasm.wasmPaths`. The
+// default `onnxruntime-web` entry resolves to the WebGL/WebGPU bundle,
+// which looks for its .wasm next to the Vite-prebundled chunk and gets the
+// SPA-fallback HTML instead ("expected magic word …, found <!do").
+// Pure-math users never download the runtime chunk. Runtime binaries are
+// resolved from the installed package (see ORT_PKG_DIST below) so Vite
+// serves them through its module/import pipeline in dev, and copies them
+// as build assets in production — including subpath (GitHub Pages) deploys.
 
 import { MODEL_URL } from './segformerModel';
 import { downloadModel, getCachedModel, putCachedModel } from './modelCache';
@@ -32,10 +37,10 @@ export type OrtModule = Awaited<ReturnType<typeof loadOrt>>;
 
 let ortPromise: Promise<unknown> | null = null;
 
-/** Dynamically load onnxruntime-web exactly once (worker singleton). */
+/** Dynamically load onnxruntime-web (extern-wasm build) exactly once. */
 export function loadOrt(): Promise<unknown> {
   if (!ortPromise) {
-    ortPromise = import('onnxruntime-web').catch((e: unknown) => {
+    ortPromise = import('onnxruntime-web/wasm').catch((e: unknown) => {
       ortPromise = null; // allow retry on next enable
       throw e instanceof Error ? e : new Error(String(e));
     });
@@ -43,26 +48,33 @@ export function loadOrt(): Promise<unknown> {
   return ortPromise;
 }
 
-// ORT runtime files live in `public/ort/` (copied from the installed
-// onnxruntime-web dist at M5 implementation time — deep `?url` imports
-// into the package are rejected by Vite's exports-map resolution).
-// `import.meta.env.BASE_URL` keeps subpath (GitHub Pages) deployments
-// correct in both dev and build. Files are fetched lazily by ORT only
-// when AI Assist is first enabled.
-function ortAsset(name: string): string {
-  const base = import.meta.env.BASE_URL ?? './';
-  return `${base}ort/${name}`;
+// ORT runtime dir, resolved through Vite's asset pipeline (`?url` imports
+// of package-exported files — see package.json exports for
+// `./ort-wasm-simd-threaded.*`). Vite serves these in dev and emits them in
+// build; deriving the prefix from a sibling asset URL keeps subpath deploys
+// correct. Do NOT point wasmPaths at `public/ort/`: in dev, ORT appends
+// `?import` to the .mjs URL and Vite 500s on `?import` for public files
+// ("should not be imported from source code"), failing backend init with
+// "Failed to fetch dynamically imported module: …/ort/…mjs?import".
+import ortThreadedWasmUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
+import ortThreadedMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
+
+/**
+ * ORT 1.24 `wasmPaths` object form: explicit URLs for the threaded runtime.
+ * (A plain string prefix fails in production builds — Vite emits hashed
+ * filenames like `ort-wasm-simd-threaded-<hash>.wasm` while ORT appends the
+ * canonical name to a prefix. Explicit URLs sidestep hashing in dev+build.)
+ */
+function ortWasmPaths(): { wasm: string; mjs: string } {
+  return { wasm: ortThreadedWasmUrl, mjs: ortThreadedMjsUrl };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function configureWasm(ort: any): void {
   const wasm = ort.env.wasm;
-  wasm.wasmPaths = {
-    'ort-wasm-simd-threaded.wasm': ortAsset('ort-wasm-simd-threaded.wasm'),
-    'ort-wasm-simd-threaded.jsep.wasm': ortAsset('ort-wasm-simd-threaded.jsep.wasm'),
-    'ort-wasm-simd-threaded.mjs': ortAsset('ort-wasm-simd-threaded.mjs'),
-    'ort-wasm-simd-threaded.jsep.mjs': ortAsset('ort-wasm-simd-threaded.jsep.mjs'),
-  };
+  // ORT 1.24 `wasmPaths`: explicit {wasm, mjs} URLs (see ortWasmPaths).
+  // A filename→URL map keyed by canonical names is misinterpreted.
+  wasm.wasmPaths = ortWasmPaths();
   wasm.simd = true;
   // SharedArrayBuffer (threaded WASM) requires cross-origin isolation;
   // GitHub Pages cannot provide COOP/COEP, so fall back to 1 thread —
@@ -73,8 +85,13 @@ function configureWasm(ort: any): void {
 }
 
 /**
- * Create an inference session from model bytes. Tries WebGPU when the
- * browser exposes it, always falling back to WASM on any failure.
+ * Create an inference session from model bytes on the WASM EP.
+ *
+ * WASM-first (only): ORT's backend init is one-shot per module instance —
+ * `initWasm()` latches on first failure ("previous call to 'initWasm()'
+ * failed"), so attempting WebGPU (weaker quantized-op coverage) first
+ * would poison the verified WASM path. Surface the FIRST error verbatim:
+ * later retries only report the latched poison, hiding the real cause.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function createSession(
@@ -84,25 +101,16 @@ export async function createSession(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const ort: any = await loadOrt();
   configureWasm(ort);
-  const options = { graphOptimizationLevel: 'all' };
-  const hasWebGpu =
-    typeof navigator !== 'undefined' && 'gpu' in navigator;
-  if (hasWebGpu) {
-    try {
-      const session = await ort.InferenceSession.create(bytes.slice(0), {
-        ...options,
-        executionProviders: ['webgpu'],
-      });
-      return { session, ort, provider: 'WebGPU', fromCache };
-    } catch {
-      // Quantized-op coverage gaps etc. — fall through to WASM.
-    }
+  try {
+    const session = await ort.InferenceSession.create(bytes.slice(0), {
+      graphOptimizationLevel: 'all',
+      executionProviders: ['wasm'],
+    });
+    return { session, ort, provider: 'WASM SIMD', fromCache };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new Error(`[wasm] ${msg} (wasm=${ortThreadedWasmUrl})`);
   }
-  const session = await ort.InferenceSession.create(bytes.slice(0), {
-    ...options,
-    executionProviders: ['wasm'],
-  });
-  return { session, ort, provider: 'WASM SIMD', fromCache };
 }
 
 export interface EnsureSessionCallbacks {
